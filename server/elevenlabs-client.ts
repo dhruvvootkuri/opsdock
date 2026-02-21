@@ -28,11 +28,12 @@ export async function generateSpeech(
       body: JSON.stringify({
         text,
         model_id: "eleven_flash_v2_5",
+        output_format: "mp3_22050_32",
         voice_settings: {
           stability: 0.5,
           similarity_boost: 0.75,
-          style: 0.3,
-          use_speaker_boost: true,
+          style: 0.0,
+          use_speaker_boost: false,
         },
       }),
     }

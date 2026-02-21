@@ -652,15 +652,19 @@ export async function registerRoutes(
         return;
       }
 
+      const totalStart = Date.now();
       console.log(`[TWILIO-GATHER] Generating AI response...`);
       const aiStart = Date.now();
       const { response, isDone, actionNeeded } = await generateNextResponse(state, speechResult);
-      console.log(`[TWILIO-GATHER] AI response in ${Date.now() - aiStart}ms: "${response.substring(0, 60)}..."`);
+      const aiElapsed = Date.now() - aiStart;
 
+      const ttsStart = Date.now();
       const responseAudioId = `resp-${callSid}-${Date.now()}`;
       await generateTtsAudioCached(response, responseAudioId);
+      const ttsElapsed = Date.now() - ttsStart;
 
-      console.log(`[CALL-AI] Spoken response: "${response.substring(0, 80)}"`);
+      const totalElapsed = Date.now() - totalStart;
+      console.log(`[TWILIO-GATHER] TIMING: AI=${aiElapsed}ms, TTS=${ttsElapsed}ms, Total=${totalElapsed}ms | Response: "${response.substring(0, 60)}"`);
 
       await updateLiveTranscript(state);
 
@@ -706,16 +710,14 @@ export async function registerRoutes(
     }
   });
 
-  // Legacy TwiML endpoint (kept for backwards compatibility)
   app.post("/api/twilio/twiml", async (req, res) => {
     try {
       const { script } = req.body;
-      const audioUrl = await generateTtsAudio(script || "Hello, this is an automated call from OpsDock.", 0);
+      const text = script || "Hello, this is an automated call from OpsDock.";
+      const audioId = `twiml-${Date.now()}`;
+      await generateTtsAudioCached(text, audioId);
 
-      const twiml = audioUrl
-        ? `<?xml version="1.0" encoding="UTF-8"?><Response><Play>${audioUrl}</Play><Pause length="30"/></Response>`
-        : `<?xml version="1.0" encoding="UTF-8"?><Response><Say voice="Polly.Joanna">${escapeXml(script || "Hello, this is an automated call from OpsDock.")}</Say><Pause length="30"/></Response>`;
-
+      const twiml = `<?xml version="1.0" encoding="UTF-8"?><Response>${buildSayTwiml(text, audioId)}<Pause length="30"/></Response>`;
       res.set("Content-Type", "text/xml");
       res.send(twiml);
     } catch (error) {

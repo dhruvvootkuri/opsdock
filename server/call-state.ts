@@ -26,6 +26,7 @@ export interface CallState {
   maxTurns: number;
   isComplete: boolean;
   createdAt: number;
+  systemPrompt: string;
 }
 
 const activeCallStates = new Map<string, CallState>();
@@ -41,6 +42,31 @@ setInterval(() => {
   }
 }, 5 * 60 * 1000);
 
+function buildSystemPrompt(params: {
+  targetName: string;
+  goal: string;
+  constraints: string;
+  workflowType: string;
+  script: string;
+  callPlanSteps: string[];
+}): string {
+  const steps = params.callPlanSteps.length > 0
+    ? `\nCall plan: ${params.callPlanSteps.slice(0, 4).join(" → ")}`
+    : "";
+
+  return `You are on a live phone call with ${params.targetName}. Be natural, warm, conversational. Speak like a real person — use short sentences, react to what they say, adapt your tone.
+
+Goal: ${params.goal}${params.constraints ? `\nConstraints: ${params.constraints}` : ""}${steps}
+
+Rules:
+- Reply with ONLY spoken words, 1-2 sentences max
+- Never say you're an AI or assistant
+- Listen and respond to what they actually say
+- If they sound confused, clarify naturally
+- If they're busy, offer to call back
+- When the goal is achieved or they want to end the call, say goodbye warmly`;
+}
+
 export function createCallState(params: {
   callSid: string;
   campaignId: number;
@@ -52,6 +78,7 @@ export function createCallState(params: {
   script: string;
   callPlanSteps: string[];
 }): CallState {
+  const systemPrompt = buildSystemPrompt(params);
   const state: CallState = {
     ...params,
     turns: [],
@@ -59,9 +86,9 @@ export function createCallState(params: {
     maxTurns: 10,
     isComplete: false,
     createdAt: Date.now(),
+    systemPrompt,
   };
   activeCallStates.set(params.callSid, state);
-  cleanupOldStates();
   return state;
 }
 
@@ -81,62 +108,45 @@ export function removeCallState(callSid: string): void {
   activeCallStates.delete(callSid);
 }
 
-function cleanupOldStates() {
-  const now = Date.now();
-  for (const [sid, state] of activeCallStates) {
-    if (now - state.createdAt > CALL_STATE_TTL) {
-      activeCallStates.delete(sid);
-    }
-  }
-}
-
 export function getTranscriptText(state: CallState): string {
   return state.turns.map(t => `${t.role === "ai" ? "Agent" : state.targetName}: ${t.text}`).join("\n");
 }
 
-async function callLLM(messages: { role: "system" | "user" | "assistant"; content: string }[], maxTokens: number = 150): Promise<string> {
+async function callLLM(
+  systemPrompt: string,
+  messages: { role: "user" | "assistant"; content: string }[],
+  maxTokens: number = 80
+): Promise<string> {
+  const startTime = Date.now();
   try {
     const response = await openai.chat.completions.create({
       model: "gpt-5-nano",
-      messages,
+      messages: [
+        { role: "system", content: systemPrompt },
+        ...messages,
+      ],
       max_completion_tokens: maxTokens,
+      temperature: 0.7,
     });
 
-    const raw = response.choices[0]?.message?.content;
-    console.log(`[CALL-AI] Raw LLM response: "${(raw || "NULL").substring(0, 150)}"`);
-
-    if (raw && raw.trim().length > 0) {
-      return raw.trim();
-    }
-
-    console.warn("[CALL-AI] LLM returned empty, trying simpler prompt...");
-    const simpleResponse = await openai.chat.completions.create({
-      model: "gpt-5-nano",
-      messages: [messages[messages.length - 1]],
-      max_completion_tokens: maxTokens,
-    });
-
-    const simpleRaw = simpleResponse.choices[0]?.message?.content;
-    console.log(`[CALL-AI] Simple retry response: "${(simpleRaw || "NULL").substring(0, 150)}"`);
-    return simpleRaw?.trim() || "";
+    const raw = response.choices[0]?.message?.content?.trim() || "";
+    const elapsed = Date.now() - startTime;
+    console.log(`[CALL-AI] LLM response in ${elapsed}ms: "${raw.substring(0, 80)}"`);
+    return raw.replace(/^["']|["']$/g, "").trim();
   } catch (err: any) {
-    console.error(`[CALL-AI] LLM error: ${err?.message}`);
+    console.error(`[CALL-AI] LLM error (${Date.now() - startTime}ms): ${err?.message}`);
     return "";
   }
 }
 
 export async function generateOpeningLine(state: CallState): Promise<string> {
-  const result = await callLLM([
-    {
-      role: "user",
-      content: `You are making a phone call. Your goal is: "${state.goal}". You are calling ${state.targetName}. Write a short, warm, natural opening line (1-2 sentences). Do not say you are an AI. Just the spoken words.`
-    }
-  ], 100);
+  const result = await callLLM(
+    state.systemPrompt,
+    [{ role: "user", content: "Generate your opening line for this call. Be warm and natural." }],
+    60
+  );
 
-  if (result && result.length > 5) {
-    let cleaned = result.replace(/^["']|["']$/g, "").trim();
-    return cleaned;
-  }
+  if (result && result.length > 5) return result;
   return getFallbackOpening(state);
 }
 
@@ -157,45 +167,22 @@ function getFallbackOpening(state: CallState): string {
 export async function generateNextResponse(state: CallState, humanSpeech: string): Promise<{ response: string; isDone: boolean; actionNeeded: string | null }> {
   state.turns.push({ role: "human", text: humanSpeech, timestamp: Date.now() });
 
+  const chatMessages: { role: "user" | "assistant"; content: string }[] = [];
   const recentTurns = state.turns.slice(-6);
-  const convoSummary = recentTurns.map(t =>
-    t.role === "ai" ? `You said: "${t.text}"` : `They said: "${t.text}"`
-  ).join("\n");
-
-  const prompt = `You are on a live phone call with ${state.targetName}. Your goal: "${state.goal}".
-
-Here's the recent conversation:
-${convoSummary}
-
-What do you say next? Reply with ONLY the spoken words (1-2 sentences). Be natural and conversational. Do not say you are an AI. Do not use quotation marks.`;
-
-  const aiText = await callLLM([{ role: "user", content: prompt }], 150);
-
-  let response = aiText;
-  if (!response || response.length < 3) {
-    const turnCount = state.turns.filter(t => t.role === "human").length;
-    const lastSpeech = humanSpeech.toLowerCase();
-
-    if (lastSpeech.includes("hello") || lastSpeech.includes("hi") || lastSpeech.includes("yeah")) {
-      if (state.goal.toLowerCase().includes("friend") || state.goal.toLowerCase().includes("tell") || state.goal.toLowerCase().includes("value") || state.goal.toLowerCase().includes("love")) {
-        response = turnCount <= 1
-          ? `Great! So I'm calling because a friend of yours wanted me to pass along a message. They wanted you to know that they really value your friendship and care about you.`
-          : `Your friend just really wanted you to know how much they appreciate you. That's really all — just wanted to make sure you heard it directly!`;
-      } else {
-        response = `Thanks for picking up! I'm calling about ${state.goal.substring(0, 80)}. Do you have a quick moment?`;
-      }
-    } else if (lastSpeech.includes("who") || lastSpeech.includes("what")) {
-      response = `I'm calling on behalf of someone who asked me to reach out. It's about: ${state.goal.substring(0, 80)}.`;
-    } else if (lastSpeech.includes("busy") || lastSpeech.includes("not a good time") || lastSpeech.includes("later")) {
-      response = `No problem at all! I'll try you another time. Have a great day!`;
-    } else if (lastSpeech.includes("bye") || lastSpeech.includes("goodbye") || lastSpeech.includes("thanks")) {
-      response = `Thank you so much for your time! Take care and have a wonderful day!`;
+  for (const turn of recentTurns) {
+    if (turn.role === "ai") {
+      chatMessages.push({ role: "assistant", content: turn.text });
     } else {
-      response = `I appreciate that. Just to make sure we're on the same page — I'm reaching out about ${state.goal.substring(0, 60)}. Does that make sense?`;
+      chatMessages.push({ role: "user", content: turn.text });
     }
   }
 
-  response = response.replace(/^["']|["']$/g, "").trim();
+  const aiText = await callLLM(state.systemPrompt, chatMessages, 80);
+
+  let response = aiText;
+  if (!response || response.length < 3) {
+    response = generateFallbackResponse(state, humanSpeech);
+  }
 
   state.turns.push({ role: "ai", text: response, timestamp: Date.now() });
 
@@ -209,17 +196,33 @@ What do you say next? Reply with ONLY the spoken words (1-2 sentences). Be natur
   let actionNeeded: string | null = null;
   const actionPatterns = /\b(book|reserve|confirm|order|schedule|commit)\b/i;
   if (actionPatterns.test(response) && actionPatterns.test(humanSpeech)) {
-    try {
-      const actionResult = await callLLM([
-        { role: "user", content: `Based on this conversation, has something been agreed upon that needs human approval (a booking, order, commitment)? If yes, describe it briefly. If no, say "no".\n\nConversation:\n${getTranscriptText(state)}` }
-      ], 100);
-      if (actionResult && actionResult.toLowerCase() !== "no" && actionResult.length > 3) {
-        actionNeeded = actionResult;
-      }
-    } catch {}
+    actionNeeded = `Potential agreement detected during call with ${state.targetName}. Review transcript for details.`;
   }
 
   return { response, isDone, actionNeeded };
+}
+
+function generateFallbackResponse(state: CallState, humanSpeech: string): string {
+  const speech = humanSpeech.toLowerCase();
+  const goal = state.goal.toLowerCase();
+  const isPersonal = goal.includes("friend") || goal.includes("tell") || goal.includes("value") || goal.includes("love");
+
+  if (speech.includes("hello") || speech.includes("hi") || speech.includes("yeah") || speech.includes("yes")) {
+    if (isPersonal) {
+      return `Great! So a friend of yours wanted me to pass along a message. They really value your friendship and wanted you to know how much you mean to them.`;
+    }
+    return `Thanks for picking up! I'm reaching out about ${state.goal.substring(0, 60)}. Do you have a quick moment?`;
+  }
+  if (speech.includes("who") || speech.includes("what")) {
+    return `I'm calling on behalf of someone who asked me to reach out. It's regarding ${state.goal.substring(0, 60)}.`;
+  }
+  if (speech.includes("busy") || speech.includes("not a good time") || speech.includes("later") || speech.includes("call back")) {
+    return `No problem at all! I'll try you another time. Have a great day!`;
+  }
+  if (speech.includes("bye") || speech.includes("goodbye") || speech.includes("thanks")) {
+    return `Thank you so much for your time! Take care!`;
+  }
+  return `I appreciate that. So regarding ${state.goal.substring(0, 50)} — does that work for you?`;
 }
 
 export async function analyzeCallTranscript(state: CallState): Promise<{
@@ -230,18 +233,14 @@ export async function analyzeCallTranscript(state: CallState): Promise<{
 }> {
   const transcript = getTranscriptText(state);
 
-  const result = await callLLM([
-    {
+  const result = await callLLM(
+    "You analyze phone call transcripts. Reply with valid JSON only, no markdown.",
+    [{
       role: "user",
-      content: `Analyze this phone call. Goal was: "${state.goal}". Target: ${state.targetName}.
-
-Transcript:
-${transcript}
-
-Reply with JSON only:
-{"summary": "2-3 sentence summary", "outcome": "success or partial_success or needs_followup or declined or no_info", "nextSteps": ["step1"], "approvalNeeded": null}`
-    }
-  ], 300);
+      content: `Goal: "${state.goal}". Target: ${state.targetName}.\n\nTranscript:\n${transcript}\n\nReply JSON: {"summary":"2 sentences","outcome":"success|partial_success|needs_followup|declined","nextSteps":["step"],"approvalNeeded":null}`
+    }],
+    200
+  );
 
   try {
     const cleaned = result.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
