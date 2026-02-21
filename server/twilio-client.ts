@@ -44,6 +44,9 @@ export async function getTwilioClient() {
 }
 
 export async function getTwilioFromPhoneNumber() {
+  if (process.env.TWILIO_FROM_NUMBER) {
+    return process.env.TWILIO_FROM_NUMBER;
+  }
   const { phoneNumber } = await getCredentials();
   return phoneNumber;
 }
