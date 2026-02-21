@@ -770,13 +770,24 @@ function escapeXml(text: string): string {
 }
 
 async function generateScriptWithAI(goal: string, constraints: string, workflowType: string, tone: string = "professional"): Promise<string> {
-  const response = await openai.chat.completions.create({
-    model: "gpt-5-nano",
-    messages: [
-      { role: "system", content: `You are a call script writer for OpsDock. Write a concise, ${tone} phone call script for the given goal. Include greeting, main ask, handling objections, and closing. Keep it under 200 words.` },
-      { role: "user", content: `Goal: ${goal}\nConstraints: ${constraints}\nWorkflow type: ${workflowType}` }
-    ],
-    max_completion_tokens: 500,
-  });
-  return response.choices[0]?.message?.content || "Script generation failed.";
+  try {
+    const response = await openai.chat.completions.create({
+      model: "gpt-5-nano",
+      messages: [
+        { role: "system", content: `You are a call script writer. Write a concise, ${tone} phone call script for the given goal. Include: natural greeting, main purpose, how to handle common responses, and a polite closing. Keep it under 200 words. Write it as natural dialogue guidance, not robotic instructions.` },
+        { role: "user", content: `Goal: ${goal}\nConstraints: ${constraints || "None"}\nWorkflow type: ${workflowType}` }
+      ],
+      max_completion_tokens: 500,
+    });
+    const content = response.choices[0]?.message?.content;
+    if (content && content.length > 10) return content;
+    return generateFallbackScript(goal, workflowType);
+  } catch (err: any) {
+    console.error("[SCRIPT-AI] Failed to generate script:", err?.message);
+    return generateFallbackScript(goal, workflowType);
+  }
+}
+
+function generateFallbackScript(goal: string, workflowType: string): string {
+  return `Call Goal: ${goal}\n\nApproach:\n1. Greet them warmly and introduce yourself\n2. Explain why you're calling in simple terms\n3. Listen to their response and adapt\n4. If they're interested, work out the details\n5. If they're busy, offer to call back\n6. Thank them and say goodbye\n\nKeep it natural and friendly.`;
 }
