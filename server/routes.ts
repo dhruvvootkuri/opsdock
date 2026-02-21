@@ -7,8 +7,6 @@ import { z } from "zod";
 import OpenAI from "openai";
 import { isTwilioConfigured, makeCall, getTwilioFromPhoneNumber } from "./twilio-client";
 import { isElevenLabsConfigured, generateSpeech, listVoices, getApiUsage } from "./elevenlabs-client";
-import { writeFileSync, mkdirSync, existsSync } from "fs";
-import path from "path";
 import {
   createCallState, getCallState, endCallState, removeCallState,
   generateOpeningLine, generateNextResponse, analyzeCallTranscript,
@@ -30,31 +28,52 @@ const openai = new OpenAI({
   baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL,
 });
 
-const audioDir = path.join(process.cwd(), "tmp", "audio");
-if (!existsSync(audioDir)) {
-  mkdirSync(audioDir, { recursive: true });
-}
+const audioCache = new Map<string, Buffer>();
 
-async function generateTtsAudio(text: string, campaignId: number): Promise<string | null> {
+const AUDIO_CACHE_TTL = 10 * 60 * 1000;
+setInterval(() => {
+  const now = Date.now();
+  for (const key of audioCache.keys()) {
+    const ts = parseInt(key.split("-").pop() || "0");
+    if (ts && now - ts > AUDIO_CACHE_TTL) {
+      audioCache.delete(key);
+    }
+  }
+}, 60 * 1000);
+
+async function generateTtsAudioCached(text: string, audioId: string): Promise<boolean> {
   const elConfigured = await isElevenLabsConfigured();
-  if (!elConfigured) return null;
+  if (!elConfigured) {
+    console.log(`[TTS] ElevenLabs not configured, will use Twilio Polly voice`);
+    return false;
+  }
 
   try {
+    console.log(`[TTS] Generating ElevenLabs audio for: "${text.substring(0, 60)}..." (id: ${audioId})`);
+    const startTime = Date.now();
     const audioBuffer = await generateSpeech(text);
-    const filename = `call_${campaignId}_${Date.now()}.mp3`;
-    const filepath = path.join(audioDir, filename);
-    writeFileSync(filepath, audioBuffer);
-    return `${getBaseUrl()}/tmp/audio/${filename}`;
-  } catch (err) {
-    console.error("ElevenLabs TTS failed:", err);
-    return null;
+    const elapsed = Date.now() - startTime;
+    console.log(`[TTS] ElevenLabs audio generated in ${elapsed}ms, ${audioBuffer.length} bytes (id: ${audioId})`);
+    audioCache.set(audioId, audioBuffer);
+    return true;
+  } catch (err: any) {
+    console.error(`[TTS] ElevenLabs TTS failed: ${err?.message}`);
+    return false;
   }
 }
 
-function buildSayTwiml(text: string, audioUrl: string | null): string {
-  if (audioUrl) {
+function hasValidAudio(audioId: string): boolean {
+  const buf = audioCache.get(audioId);
+  return !!buf && buf.length > 0;
+}
+
+function buildSayTwiml(text: string, audioId: string | null): string {
+  if (audioId && hasValidAudio(audioId)) {
+    const audioUrl = `${getBaseUrl()}/api/tts/audio/${audioId}`;
+    console.log(`[TTS] Using ElevenLabs audio: ${audioUrl}`);
     return `<Play>${audioUrl}</Play>`;
   }
+  console.log(`[TTS] Using Twilio Polly voice for: "${text.substring(0, 40)}..."`);
   return `<Say voice="Polly.Joanna">${escapeXml(text)}</Say>`;
 }
 
@@ -188,7 +207,29 @@ export async function registerRoutes(
       if (twilioReady && nextTarget.phone) {
         try {
           const baseUrl = getBaseUrl();
-          const twimlUrl = `${baseUrl}/api/twilio/voice?campaignId=${id}&targetId=${nextTarget.id}`;
+          const script = campaign.scripts?.[0]?.content || generateScript(campaign.workflowType, campaign.goal);
+          const planSteps = campaign.callPlan?.map((s: any) => s.action) || [];
+
+          const preCallState = createCallState({
+            callSid: `pre_${Date.now()}`,
+            campaignId: id,
+            targetId: nextTarget.id,
+            targetName: nextTarget.name,
+            goal: campaign.goal,
+            constraints: campaign.constraints || "",
+            workflowType: campaign.workflowType,
+            script,
+            callPlanSteps: planSteps,
+          });
+
+          console.log(`[CALL] Pre-generating opening line + TTS for ${nextTarget.name}...`);
+          const opening = await generateOpeningLine(preCallState);
+          preCallState.turns.push({ role: "ai", text: opening, timestamp: Date.now() });
+
+          const greetingAudioId = `greeting-${id}-${nextTarget.id}-${Date.now()}`;
+          await generateTtsAudioCached(opening, greetingAudioId);
+
+          const twimlUrl = `${baseUrl}/api/twilio/voice?campaignId=${id}&targetId=${nextTarget.id}&preCallSid=${encodeURIComponent(preCallState.callSid)}&greetingAudioId=${encodeURIComponent(greetingAudioId)}`;
 
           const result = await makeCall(
             nextTarget.phone,
@@ -196,6 +237,21 @@ export async function registerRoutes(
             `${baseUrl}/api/twilio/status`
           );
           callMode = "real";
+
+          removeCallState(preCallState.callSid);
+          preCallState.callSid = result.callSid;
+          const realState = createCallState({
+            callSid: result.callSid,
+            campaignId: id,
+            targetId: nextTarget.id,
+            targetName: nextTarget.name,
+            goal: campaign.goal,
+            constraints: campaign.constraints || "",
+            workflowType: campaign.workflowType,
+            script,
+            callPlanSteps: planSteps,
+          });
+          realState.turns = preCallState.turns;
 
           await storage.updateTargetStatus(nextTarget.id, "calling");
 
@@ -423,7 +479,21 @@ export async function registerRoutes(
     }
   });
 
-  app.use("/tmp/audio", (await import("express")).static(audioDir));
+  app.get("/api/tts/audio/:audioId", (req, res) => {
+    const { audioId } = req.params;
+    const buffer = audioCache.get(audioId);
+    if (!buffer || buffer.length === 0) {
+      console.log(`[TTS] Audio not found in cache: ${audioId}`);
+      return res.status(404).send("Audio not found");
+    }
+    console.log(`[TTS] Serving cached audio: ${audioId} (${buffer.length} bytes)`);
+    res.set({
+      "Content-Type": "audio/mpeg",
+      "Content-Length": buffer.length.toString(),
+      "Cache-Control": "public, max-age=300",
+    });
+    res.send(buffer);
+  });
 
   // ==========================================
   // TWILIO INTERACTIVE CALL ENDPOINTS
@@ -434,6 +504,10 @@ export async function registerRoutes(
       const campaignId = parseInt(req.query.campaignId as string || req.body.campaignId || "0");
       const targetId = parseInt(req.query.targetId as string || req.body.targetId || "0");
       const callSid = req.body.CallSid || `pending_${Date.now()}`;
+      const greetingAudioId = req.query.greetingAudioId as string || "";
+      const preCallSid = req.query.preCallSid as string || "";
+
+      console.log(`[TWILIO-VOICE] Incoming call. CampaignId=${campaignId}, TargetId=${targetId}, CallSid=${callSid}, PreCallSid=${preCallSid}, GreetingAudioId=${greetingAudioId}`);
 
       if (isNaN(campaignId) || campaignId <= 0 || isNaN(targetId) || targetId <= 0) {
         res.set("Content-Type", "text/xml");
@@ -441,40 +515,88 @@ export async function registerRoutes(
         return;
       }
 
-      const campaign = await storage.getCampaignWithRelations(campaignId);
-      if (!campaign) {
-        res.set("Content-Type", "text/xml");
-        res.send(`<?xml version="1.0" encoding="UTF-8"?><Response><Say voice="Polly.Joanna">Sorry, campaign not found. Goodbye.</Say><Hangup/></Response>`);
-        return;
+      let state = getCallState(callSid);
+      if (!state && preCallSid) {
+        state = getCallState(preCallSid);
+        if (state) {
+          removeCallState(preCallSid);
+          state.callSid = callSid;
+          createCallState({
+            callSid,
+            campaignId: state.campaignId,
+            targetId: state.targetId,
+            targetName: state.targetName,
+            goal: state.goal,
+            constraints: state.constraints,
+            workflowType: state.workflowType,
+            script: state.script,
+            callPlanSteps: state.callPlanSteps,
+          });
+          const freshState = getCallState(callSid);
+          if (freshState) {
+            freshState.turns = state.turns;
+            state = freshState;
+          }
+        }
       }
 
-      const target = campaign.targets.find(t => t.id === targetId);
-      const script = campaign.scripts?.[0]?.content || generateScript(campaign.workflowType, campaign.goal);
-      const planSteps = campaign.callPlan?.map(s => s.action) || [];
+      if (!state) {
+        const campaign = await storage.getCampaignWithRelations(campaignId);
+        if (!campaign) {
+          res.set("Content-Type", "text/xml");
+          res.send(`<?xml version="1.0" encoding="UTF-8"?><Response><Say voice="Polly.Joanna">Sorry, campaign not found. Goodbye.</Say><Hangup/></Response>`);
+          return;
+        }
+        const target = campaign.targets.find(t => t.id === targetId);
+        const script = campaign.scripts?.[0]?.content || generateScript(campaign.workflowType, campaign.goal);
+        const planSteps = campaign.callPlan?.map((s: any) => s.action) || [];
 
-      const state = createCallState({
-        callSid,
-        campaignId,
-        targetId,
-        targetName: target?.name || "Contact",
-        goal: campaign.goal,
-        constraints: campaign.constraints || "",
-        workflowType: campaign.workflowType,
-        script,
-        callPlanSteps: planSteps,
-      });
+        state = createCallState({
+          callSid,
+          campaignId,
+          targetId,
+          targetName: target?.name || "Contact",
+          goal: campaign.goal,
+          constraints: campaign.constraints || "",
+          workflowType: campaign.workflowType,
+          script,
+          callPlanSteps: planSteps,
+        });
+      }
 
-      const opening = await generateOpeningLine(state);
-      state.turns.push({ role: "ai", text: opening, timestamp: Date.now() });
+      let opening = state.turns.find(t => t.role === "ai")?.text || "";
+      if (!opening) {
+        opening = await generateOpeningLine(state);
+        state.turns.push({ role: "ai", text: opening, timestamp: Date.now() });
+      }
 
-      const audioUrl = await generateTtsAudio(opening, campaignId);
+      if (!greetingAudioId || !hasValidAudio(greetingAudioId)) {
+        const newAudioId = `greeting-${campaignId}-${targetId}-${Date.now()}`;
+        await generateTtsAudioCached(opening, newAudioId);
+        if (hasValidAudio(newAudioId)) {
+          const baseUrl = getBaseUrl();
+          const gatherAction = `${baseUrl}/api/twilio/gather?callSid=${encodeURIComponent(callSid)}`;
+          const twiml = `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Gather input="speech" speechTimeout="3" timeout="10" action="${gatherAction}" method="POST">
+    ${buildSayTwiml(opening, newAudioId)}
+  </Gather>
+  <Redirect method="POST">${gatherAction}</Redirect>
+</Response>`;
+          await updateLiveTranscript(state);
+          res.set("Content-Type", "text/xml");
+          res.send(twiml);
+          return;
+        }
+      }
+
       const baseUrl = getBaseUrl();
       const gatherAction = `${baseUrl}/api/twilio/gather?callSid=${encodeURIComponent(callSid)}`;
 
       const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Gather input="speech" speechTimeout="3" timeout="10" action="${gatherAction}" method="POST">
-    ${buildSayTwiml(opening, audioUrl)}
+    ${buildSayTwiml(opening, greetingAudioId || null)}
   </Gather>
   <Redirect method="POST">${gatherAction}</Redirect>
 </Response>`;
@@ -530,17 +652,22 @@ export async function registerRoutes(
         return;
       }
 
+      console.log(`[TWILIO-GATHER] Generating AI response...`);
+      const aiStart = Date.now();
       const { response, isDone, actionNeeded } = await generateNextResponse(state, speechResult);
+      console.log(`[TWILIO-GATHER] AI response in ${Date.now() - aiStart}ms: "${response.substring(0, 60)}..."`);
 
-      const audioUrl = await generateTtsAudio(response, state.campaignId);
+      const responseAudioId = `resp-${callSid}-${Date.now()}`;
+      await generateTtsAudioCached(response, responseAudioId);
+
+      console.log(`[CALL-AI] Spoken response: "${response.substring(0, 80)}"`);
 
       await updateLiveTranscript(state);
 
       if (isDone) {
-        const finalText = response;
         const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  ${buildSayTwiml(finalText, audioUrl)}
+  ${buildSayTwiml(response, responseAudioId)}
   <Pause length="1"/>
   <Hangup/>
 </Response>`;
@@ -565,7 +692,7 @@ export async function registerRoutes(
       const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Gather input="speech" speechTimeout="3" timeout="10" action="${gatherAction}" method="POST">
-    ${buildSayTwiml(response, audioUrl)}
+    ${buildSayTwiml(response, responseAudioId)}
   </Gather>
   <Redirect method="POST">${gatherAction}</Redirect>
 </Response>`;
