@@ -478,6 +478,80 @@ export async function registerRoutes(
   app.post("/api/twilio/status", async (req, res) => {
     const { CallSid, CallStatus, CallDuration } = req.body;
     console.log(`Twilio status update: ${CallSid} -> ${CallStatus} (${CallDuration}s)`);
+
+    if (CallSid && (CallStatus === "completed" || CallStatus === "busy" || CallStatus === "no-answer" || CallStatus === "failed" || CallStatus === "canceled")) {
+      try {
+        const startEvent = await storage.findTimelineEventByCallSid(CallSid);
+        if (startEvent && startEvent.campaignId) {
+          const duration = CallDuration ? `${CallDuration}s` : "unknown duration";
+          let outcome: string;
+          let details: string;
+          let recommendation: string;
+          let targetStatus: string;
+
+          switch (CallStatus) {
+            case "completed":
+              outcome = `Call completed (${duration})`;
+              details = `Call finished successfully after ${duration}. The recipient answered and heard the message.`;
+              recommendation = "Call was delivered. Review and decide on next steps.";
+              targetStatus = "called";
+              break;
+            case "busy":
+              outcome = "Line busy";
+              details = "The recipient's line was busy. Call could not connect.";
+              recommendation = "Try calling again later.";
+              targetStatus = "failed";
+              break;
+            case "no-answer":
+              outcome = "No answer";
+              details = "The call rang but was not answered.";
+              recommendation = "Consider trying again at a different time or moving to the next target.";
+              targetStatus = "voicemail";
+              break;
+            case "failed":
+              outcome = "Call failed";
+              details = "The call could not be completed due to a technical issue.";
+              recommendation = "Check the phone number and try again.";
+              targetStatus = "failed";
+              break;
+            default:
+              outcome = `Call ${CallStatus}`;
+              details = `Call ended with status: ${CallStatus}`;
+              recommendation = "Review and decide on next steps.";
+              targetStatus = "called";
+          }
+
+          await storage.createTimelineEvent({
+            campaignId: startEvent.campaignId,
+            targetId: startEvent.targetId,
+            type: "call_ended",
+            outcome,
+            details,
+            recommendation,
+          });
+
+          if (startEvent.targetId) {
+            await storage.updateTargetStatus(startEvent.targetId, targetStatus);
+          }
+
+          if (CallStatus === "completed" && startEvent.targetId) {
+            await storage.createApproval({
+              campaignId: startEvent.campaignId,
+              targetId: startEvent.targetId,
+              timelineEventId: startEvent.id,
+              actionType: "review_call",
+              description: `Review completed call (${duration}). Decide on follow-up actions.`,
+              status: "pending",
+            });
+          }
+
+          console.log(`[TWILIO] Updated timeline for call ${CallSid}: ${outcome}`);
+        }
+      } catch (err: any) {
+        console.error(`[TWILIO] Failed to update timeline for ${CallSid}:`, err?.message);
+      }
+    }
+
     res.sendStatus(200);
   });
 

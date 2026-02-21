@@ -38,6 +38,12 @@ const OUTCOME_STYLES: Record<string, string> = {
   negotiating: "text-chart-5",
   too_expensive: "text-chart-4",
   booked: "text-chart-3",
+  initiated: "text-chart-2",
+  line_busy: "text-chart-4",
+  call_failed: "text-destructive",
+  active: "text-chart-2",
+  no_answer: "text-muted-foreground",
+  call_completed: "text-chart-3",
 };
 
 function TimelineEventCard({ event }: { event: TimelineEvent }) {

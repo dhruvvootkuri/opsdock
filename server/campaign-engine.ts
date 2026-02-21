@@ -5,18 +5,69 @@ const openai = new OpenAI({
   baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL,
 });
 
+function extractPhoneNumbers(text: string): string[] {
+  const rawDigitGroups: string[] = [];
+
+  const formatted = /\+?1?\s*\(?(\d{3})\)?[-.\s]*(\d{3})[-.\s]*(\d{4})(?!\d)/g;
+  let match;
+  while ((match = formatted.exec(text)) !== null) {
+    rawDigitGroups.push(match[1] + match[2] + match[3]);
+  }
+
+  const continuous = /(?<!\d)1(\d{10})(?!\d)/g;
+  while ((match = continuous.exec(text)) !== null) {
+    rawDigitGroups.push(match[1]);
+  }
+
+  const unique = Array.from(new Set(rawDigitGroups));
+  return unique.map(d => `+1${d}`);
+}
+
+function extractContactNames(text: string): string[] {
+  const namePatterns = [
+    /(?:call|contact|reach|phone)\s+(?:my\s+)?(\w+(?:\s+\w+)?)/gi,
+    /(?:named?|called?)\s+(\w+(?:\s+\w+)?)/gi,
+  ];
+  const names: string[] = [];
+  const stopWords = new Set(["the", "a", "an", "my", "this", "that", "him", "her", "them", "it", "to", "and", "or", "at", "in", "on", "for", "about"]);
+  for (const pattern of namePatterns) {
+    let match;
+    while ((match = pattern.exec(text)) !== null) {
+      const name = match[1].trim();
+      if (name.length > 1 && !stopWords.has(name.toLowerCase()) && !/^\d+$/.test(name)) {
+        names.push(name);
+      }
+    }
+  }
+  return names;
+}
+
 export async function generateTargetsWithAI(workflowType: string, goal: string, constraints: string): Promise<Array<{name: string; phone: string; details: string; status: string; priority: number}>> {
+  const explicitPhones = extractPhoneNumbers(goal + " " + constraints);
+  const explicitNames = extractContactNames(goal);
+  
+  if (explicitPhones.length > 0) {
+    console.log("[TARGETS] Found explicit phone numbers in goal:", explicitPhones);
+    return explicitPhones.map((phone, i) => ({
+      name: explicitNames[i] || `Contact ${i + 1}`,
+      phone,
+      details: goal.slice(0, 100),
+      status: "pending",
+      priority: i + 1,
+    }));
+  }
+
   try {
     const response = await openai.chat.completions.create({
       model: "gpt-5-nano",
       messages: [
         {
           role: "system",
-          content: `Generate 5 realistic business/contact names for a calling campaign. Return ONLY a JSON array of objects with "name" and "details" fields. No markdown fences.`
+          content: `Generate 5 realistic business/contact targets for a calling campaign. If the goal mentions specific phone numbers or contact names, use those EXACTLY. Return ONLY a JSON array of objects with "name", "phone" (in +1XXXXXXXXXX format), and "details" fields. No markdown fences.`
         },
         {
           role: "user",
-          content: `Campaign type: ${workflowType}. Goal: ${goal}. Constraints: ${constraints}. Generate 5 targets as JSON array with "name" and "details" fields only.`
+          content: `Campaign type: ${workflowType}. Goal: ${goal}. Constraints: ${constraints}. Generate targets as JSON array.`
         }
       ],
       max_completion_tokens: 500,

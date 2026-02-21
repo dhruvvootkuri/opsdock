@@ -32,6 +32,7 @@ export default function Dashboard() {
   const { data: campaign, isLoading: campaignLoading } = useQuery<CampaignWithRelations>({
     queryKey: ["/api/campaigns", activeCampaignId],
     enabled: !!activeCampaignId,
+    refetchInterval: 5000,
   });
 
   useEffect(() => {

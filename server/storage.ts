@@ -1,5 +1,5 @@
 import { db } from "./db";
-import { eq, desc, asc } from "drizzle-orm";
+import { eq, desc, asc, like } from "drizzle-orm";
 import {
   campaigns, targets, callPlanSteps, timelineEvents, approvals, scripts, playbooks,
   type Campaign, type InsertCampaign,
@@ -39,6 +39,8 @@ export interface IStorage {
 
   getPlaybooks(): Promise<Playbook[]>;
   createPlaybook(data: InsertPlaybook): Promise<Playbook>;
+
+  findTimelineEventByCallSid(callSid: string): Promise<TimelineEvent | undefined>;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -141,6 +143,13 @@ export class DatabaseStorage implements IStorage {
   async createPlaybook(data: InsertPlaybook): Promise<Playbook> {
     const [p] = await db.insert(playbooks).values(data).returning();
     return p;
+  }
+
+  async findTimelineEventByCallSid(callSid: string): Promise<TimelineEvent | undefined> {
+    const results = await db.select().from(timelineEvents)
+      .where(like(timelineEvents.details, `%Call SID: ${callSid}%`))
+      .orderBy(desc(timelineEvents.createdAt));
+    return results[0];
   }
 }
 
