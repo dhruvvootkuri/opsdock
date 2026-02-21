@@ -5,6 +5,20 @@ import { insertCampaignSchema, insertPlaybookSchema } from "@shared/schema";
 import { generateCallPlan, generateTargets, simulateCall, generateScript } from "./campaign-engine";
 import { z } from "zod";
 import OpenAI from "openai";
+import { isTwilioConfigured, makeCall, getTwilioFromPhoneNumber } from "./twilio-client";
+import { isElevenLabsConfigured, generateSpeech, listVoices, getApiUsage } from "./elevenlabs-client";
+import { writeFileSync, mkdirSync, existsSync } from "fs";
+import path from "path";
+
+function getBaseUrl(): string {
+  if (process.env.REPLIT_DEV_DOMAIN) {
+    return `https://${process.env.REPLIT_DEV_DOMAIN}`;
+  }
+  if (process.env.REPLIT_DOMAINS) {
+    return `https://${process.env.REPLIT_DOMAINS.split(",")[0]}`;
+  }
+  return `http://localhost:${process.env.PORT || 5000}`;
+}
 
 const openai = new OpenAI({
   apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
@@ -129,6 +143,50 @@ export async function registerRoutes(
 
       await storage.updateTargetStatus(nextTarget.id, "calling");
 
+      const twilioReady = await isTwilioConfigured();
+      let callMode = "simulated";
+      let callSid: string | null = null;
+
+      if (twilioReady && nextTarget.phone) {
+        try {
+          const script = campaign.scripts?.[0]?.content || generateScript(campaign.workflowType, campaign.goal);
+          const baseUrl = getBaseUrl();
+          const twimlUrl = `${baseUrl}/api/twilio/twiml`;
+
+          await fetch(twimlUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ script, campaignId: id }),
+          });
+
+          const result = await makeCall(
+            nextTarget.phone,
+            twimlUrl,
+            `${baseUrl}/api/twilio/status`
+          );
+          callSid = result.callSid;
+          callMode = "real";
+
+          await storage.updateTargetStatus(nextTarget.id, "called");
+
+          const event = await storage.createTimelineEvent({
+            campaignId: id,
+            targetId: nextTarget.id,
+            type: "call_started",
+            outcome: "initiated",
+            details: `Real call initiated to ${nextTarget.name} (${nextTarget.phone}). Call SID: ${callSid}`,
+            recommendation: "Call is in progress. Results will update when the call completes.",
+          });
+
+          const full = await storage.getCampaignWithRelations(id);
+          res.json({ ...full, callMode, callSid, followUpMessage: `Real call placed to ${nextTarget.name}. Twilio is handling the call now.` });
+          return;
+        } catch (err: any) {
+          console.error("Real call failed, falling back to simulation:", err.message);
+          callMode = "simulated";
+        }
+      }
+
       const result = simulateCall(campaign.workflowType, nextTarget.name);
 
       await storage.updateTargetStatus(nextTarget.id, result.targetStatus);
@@ -138,7 +196,7 @@ export async function registerRoutes(
         targetId: nextTarget.id,
         type: result.eventType,
         outcome: result.outcome,
-        details: result.details,
+        details: `[Simulated] ${result.details}`,
         transcript: result.transcript,
         recommendation: result.recommendation,
       });
@@ -176,7 +234,7 @@ export async function registerRoutes(
       }
 
       const full = await storage.getCampaignWithRelations(id);
-      res.json({ ...full, followUpMessage });
+      res.json({ ...full, callMode, followUpMessage });
     } catch (error: any) {
       res.status(500).json({ message: error.message || "Failed to run call" });
     }
@@ -299,7 +357,116 @@ export async function registerRoutes(
     }
   });
 
+  app.get("/api/integrations/status", async (_req, res) => {
+    try {
+      const [twilioOk, elevenLabsOk] = await Promise.all([
+        isTwilioConfigured(),
+        isElevenLabsConfigured(),
+      ]);
+
+      let elevenLabsUsage = null;
+      if (elevenLabsOk) {
+        try {
+          elevenLabsUsage = await getApiUsage();
+        } catch {}
+      }
+
+      let twilioPhone = null;
+      if (twilioOk) {
+        try {
+          twilioPhone = await getTwilioFromPhoneNumber();
+        } catch {}
+      }
+
+      res.json({
+        twilio: { connected: twilioOk, phoneNumber: twilioPhone },
+        elevenlabs: { connected: elevenLabsOk, usage: elevenLabsUsage },
+        openai: { connected: true },
+      });
+    } catch (error) {
+      res.status(500).json({ message: "Failed to check integrations" });
+    }
+  });
+
+  app.get("/api/elevenlabs/voices", async (_req, res) => {
+    try {
+      const voices = await listVoices();
+      res.json(voices);
+    } catch (error: any) {
+      res.status(500).json({ message: error.message || "Failed to list voices" });
+    }
+  });
+
+  app.post("/api/tts/generate", async (req, res) => {
+    try {
+      const { text, voiceId } = req.body;
+      if (!text) return res.status(400).json({ message: "Text is required" });
+
+      const audioBuffer = await generateSpeech(text, voiceId);
+
+      res.set({
+        "Content-Type": "audio/mpeg",
+        "Content-Length": audioBuffer.length.toString(),
+      });
+      res.send(audioBuffer);
+    } catch (error: any) {
+      res.status(500).json({ message: error.message || "Failed to generate speech" });
+    }
+  });
+
+  const audioDir = path.join(process.cwd(), "tmp", "audio");
+  if (!existsSync(audioDir)) {
+    mkdirSync(audioDir, { recursive: true });
+  }
+
+  app.post("/api/twilio/twiml", async (req, res) => {
+    try {
+      const { script, campaignId } = req.body;
+
+      let audioUrl: string | null = null;
+      const elConfigured = await isElevenLabsConfigured();
+
+      if (elConfigured && script) {
+        try {
+          const audioBuffer = await generateSpeech(script);
+          const filename = `call_${campaignId}_${Date.now()}.mp3`;
+          const filepath = path.join(audioDir, filename);
+          writeFileSync(filepath, audioBuffer);
+          audioUrl = `${getBaseUrl()}/tmp/audio/${filename}`;
+        } catch (err) {
+          console.error("ElevenLabs TTS failed, falling back to Twilio TTS:", err);
+        }
+      }
+
+      const twiml = audioUrl
+        ? `<?xml version="1.0" encoding="UTF-8"?><Response><Play>${audioUrl}</Play><Pause length="30"/></Response>`
+        : `<?xml version="1.0" encoding="UTF-8"?><Response><Say voice="Polly.Joanna">${escapeXml(script || "Hello, this is an automated call from OpsDock.")}</Say><Pause length="30"/></Response>`;
+
+      res.set("Content-Type", "text/xml");
+      res.send(twiml);
+    } catch (error) {
+      res.status(500).json({ message: "Failed to generate TwiML" });
+    }
+  });
+
+  app.use("/tmp/audio", (await import("express")).static(audioDir));
+
+  app.post("/api/twilio/status", async (req, res) => {
+    const { CallSid, CallStatus, CallDuration } = req.body;
+    console.log(`Twilio status update: ${CallSid} -> ${CallStatus} (${CallDuration}s)`);
+    res.sendStatus(200);
+  });
+
   return httpServer;
+}
+
+function escapeXml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
 }
 
 async function generateScriptWithAI(goal: string, constraints: string, workflowType: string, tone: string = "professional"): Promise<string> {
