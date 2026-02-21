@@ -4,8 +4,28 @@ import { storage } from "./storage";
 import { insertCampaignSchema, insertPlaybookSchema } from "@shared/schema";
 import { generateCallPlanWithAI, generateTargetsWithAI, generateMoreTargetsWithAI, simulateCallWithAI, generateScript, generateCallPlan, generateTargets } from "./campaign-engine";
 import { z } from "zod";
-import OpenAI from "openai";
+import { GoogleGenAI } from "@google/genai";
 import { isTwilioConfigured, makeCall, getTwilioFromPhoneNumber } from "./twilio-client";
+
+const gemini = new GoogleGenAI({
+  apiKey: process.env.AI_INTEGRATIONS_GEMINI_API_KEY,
+  httpOptions: {
+    apiVersion: "",
+    baseUrl: process.env.AI_INTEGRATIONS_GEMINI_BASE_URL,
+  },
+});
+
+async function askGemini(systemPrompt: string, userPrompt: string): Promise<string> {
+  const response = await gemini.models.generateContent({
+    model: "gemini-2.5-flash",
+    contents: [
+      { role: "user", parts: [{ text: systemPrompt }] },
+      { role: "model", parts: [{ text: "Understood." }] },
+      { role: "user", parts: [{ text: userPrompt }] },
+    ],
+  });
+  return response.text?.trim() || "";
+}
 import { isElevenLabsConfigured, generateSpeech, listVoices, getApiUsage } from "./elevenlabs-client";
 import {
   createCallState, getCallState, endCallState, removeCallState,
@@ -23,10 +43,6 @@ function getBaseUrl(): string {
   return `http://localhost:${process.env.PORT || 5000}`;
 }
 
-const openai = new OpenAI({
-  apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
-  baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL,
-});
 
 const audioCache = new Map<string, Buffer>();
 
@@ -300,14 +316,10 @@ export async function registerRoutes(
 
       let followUpMessage = "";
       try {
-        const aiResponse = await openai.chat.completions.create({
-          model: "gpt-5-nano",
-          messages: [
-            { role: "system", content: "You are OpsDock, a call operations assistant. Summarize call results briefly and suggest next steps. Keep it under 2 sentences." },
-            { role: "user", content: `Call to ${nextTarget.name}: ${result.outcome}. ${result.details}. What should we do next?` }
-          ],
-        });
-        followUpMessage = aiResponse.choices[0]?.message?.content || result.recommendation || "";
+        followUpMessage = await askGemini(
+          "You are OpsDock, a call operations assistant. Summarize call results briefly and suggest next steps. Keep it under 2 sentences.",
+          `Call to ${nextTarget.name}: ${result.outcome}. ${result.details}. What should we do next?`
+        ) || result.recommendation || "";
       } catch {
         followUpMessage = result.recommendation || "Call completed. Review the result and decide on next steps.";
       }
@@ -905,14 +917,10 @@ function escapeXml(text: string): string {
 
 async function generateScriptWithAI(goal: string, constraints: string, workflowType: string, tone: string = "professional"): Promise<string> {
   try {
-    const response = await openai.chat.completions.create({
-      model: "gpt-5-nano",
-      messages: [
-        { role: "system", content: `You are a call script writer. Write a concise, ${tone} phone call script for the given goal. Include: natural greeting, main purpose, how to handle common responses, and a polite closing. Keep it under 200 words. Write it as natural dialogue guidance, not robotic instructions.` },
-        { role: "user", content: `Goal: ${goal}\nConstraints: ${constraints || "None"}\nWorkflow type: ${workflowType}` }
-      ],
-    });
-    const content = response.choices[0]?.message?.content;
+    const content = await askGemini(
+      `You are a call script writer. Write a concise, ${tone} phone call script for the given goal. Include: natural greeting, main purpose, how to handle common responses, and a polite closing. Keep it under 200 words. Write it as natural dialogue guidance, not robotic instructions.`,
+      `Goal: ${goal}\nConstraints: ${constraints || "None"}\nWorkflow type: ${workflowType}`
+    );
     if (content && content.length > 10) return content;
     return generateFallbackScript(goal, workflowType);
   } catch (err: any) {

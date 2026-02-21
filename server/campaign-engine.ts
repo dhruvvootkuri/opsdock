@@ -1,9 +1,24 @@
-import OpenAI from "openai";
+import { GoogleGenAI } from "@google/genai";
 
-const openai = new OpenAI({
-  apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
-  baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL,
+const gemini = new GoogleGenAI({
+  apiKey: process.env.AI_INTEGRATIONS_GEMINI_API_KEY,
+  httpOptions: {
+    apiVersion: "",
+    baseUrl: process.env.AI_INTEGRATIONS_GEMINI_BASE_URL,
+  },
 });
+
+async function askGemini(systemPrompt: string, userPrompt: string): Promise<string> {
+  const response = await gemini.models.generateContent({
+    model: "gemini-2.5-flash",
+    contents: [
+      { role: "user", parts: [{ text: systemPrompt }] },
+      { role: "model", parts: [{ text: "Understood." }] },
+      { role: "user", parts: [{ text: userPrompt }] },
+    ],
+  });
+  return response.text?.trim() || "";
+}
 
 function extractPhoneNumbers(text: string): string[] {
   const rawDigitGroups: string[] = [];
@@ -58,21 +73,10 @@ export async function generateTargetsWithAI(workflowType: string, goal: string, 
   }
 
   try {
-    const response = await openai.chat.completions.create({
-      model: "gpt-5-nano",
-      messages: [
-        {
-          role: "system",
-          content: `Generate 5 realistic business/contact targets for a calling campaign. If the goal mentions specific phone numbers or contact names, use those EXACTLY. Return ONLY a JSON array of objects with "name", "phone" (in +1XXXXXXXXXX format), and "details" fields. No markdown fences.`
-        },
-        {
-          role: "user",
-          content: `Campaign type: ${workflowType}. Goal: ${goal}. Constraints: ${constraints}. Generate targets as JSON array.`
-        }
-      ],
-
-    });
-    const content = response.choices[0]?.message?.content || "";
+    const content = await askGemini(
+      `Generate 5 realistic business/contact targets for a calling campaign. If the goal mentions specific phone numbers or contact names, use those EXACTLY. Return ONLY a JSON array of objects with "name", "phone" (in +1XXXXXXXXXX format), and "details" fields. No markdown fences.`,
+      `Campaign type: ${workflowType}. Goal: ${goal}. Constraints: ${constraints}. Generate targets as JSON array.`
+    );
     console.log("[AI-TARGETS] Raw:", content.slice(0, 300));
     const cleaned = content.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
     
@@ -158,21 +162,10 @@ function generateTargetsFallback(workflowType: string, goal: string): Array<{nam
 
 export async function generateMoreTargetsWithAI(workflowType: string, goal: string, constraints: string, existingNames: string[]): Promise<Array<{name: string; phone: string; details: string; status: string; priority: number}>> {
   try {
-    const response = await openai.chat.completions.create({
-      model: "gpt-5-nano",
-      messages: [
-        {
-          role: "system",
-          content: `Generate 3 MORE business/contact names different from the existing ones. Return ONLY a JSON array with "name" and "details" fields. No markdown.`
-        },
-        {
-          role: "user",
-          content: `Goal: ${goal}. Existing: ${existingNames.join(", ")}. Generate 3 new different targets as JSON.`
-        }
-      ],
-
-    });
-    const content = response.choices[0]?.message?.content || "";
+    const content = await askGemini(
+      `Generate 3 MORE business/contact names different from the existing ones. Return ONLY a JSON array with "name" and "details" fields. No markdown.`,
+      `Goal: ${goal}. Existing: ${existingNames.join(", ")}. Generate 3 new different targets as JSON.`
+    );
     const cleaned = content.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
     const startPriority = existingNames.length + 1;
     
@@ -205,21 +198,10 @@ export async function generateMoreTargetsWithAI(workflowType: string, goal: stri
 
 export async function generateCallPlanWithAI(workflowType: string, goal: string, constraints: string): Promise<Array<{stepOrder: number; action: string; condition: string | null; fallback: string | null}>> {
   try {
-    const response = await openai.chat.completions.create({
-      model: "gpt-5-nano",
-      messages: [
-        {
-          role: "system",
-          content: `Generate a 6-step phone call plan as a JSON array. Each step has: stepOrder, action, condition, fallback. No markdown.`
-        },
-        {
-          role: "user",
-          content: `Create a call plan for: ${goal}. Type: ${workflowType}. Constraints: ${constraints}.`
-        }
-      ],
-
-    });
-    const content = response.choices[0]?.message?.content || "";
+    const content = await askGemini(
+      `Generate a 6-step phone call plan as a JSON array. Each step has: stepOrder, action, condition, fallback. No markdown.`,
+      `Create a call plan for: ${goal}. Type: ${workflowType}. Constraints: ${constraints}.`
+    );
     console.log("[AI-PLAN] Raw:", content.slice(0, 300));
     const cleaned = content.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
     
@@ -268,21 +250,10 @@ export async function simulateCallWithAI(workflowType: string, targetName: strin
   approval: { actionType: string; description: string } | null;
 }> {
   try {
-    const response = await openai.chat.completions.create({
-      model: "gpt-5-nano",
-      messages: [
-        {
-          role: "system",
-          content: `Simulate a phone call to "${targetName}" about: "${goal}". Return JSON with: outcome (short text), eventType ("call_ended" or "voicemail"), targetStatus ("success" or "negotiating" or "voicemail" or "failed"), details (1-2 sentences), transcript (dialog format), recommendation (1 sentence), approval (object with actionType and description, or null). No markdown.`
-        },
-        {
-          role: "user",
-          content: `Call ${targetName}. Goal: ${goal}. Constraints: ${constraints}.`
-        }
-      ],
-
-    });
-    const content = response.choices[0]?.message?.content || "";
+    const content = await askGemini(
+      `Simulate a phone call to "${targetName}" about: "${goal}". Return JSON with: outcome (short text), eventType ("call_ended" or "voicemail"), targetStatus ("success" or "negotiating" or "voicemail" or "failed"), details (1-2 sentences), transcript (dialog format), recommendation (1 sentence), approval (object with actionType and description, or null). No markdown.`,
+      `Call ${targetName}. Goal: ${goal}. Constraints: ${constraints}.`
+    );
     console.log("[AI-SIM] Raw:", content.slice(0, 300));
     const cleaned = content.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
     

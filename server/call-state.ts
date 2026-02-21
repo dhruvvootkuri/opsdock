@@ -1,8 +1,11 @@
-import OpenAI from "openai";
+import { GoogleGenAI } from "@google/genai";
 
-const openai = new OpenAI({
-  apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
-  baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL,
+const gemini = new GoogleGenAI({
+  apiKey: process.env.AI_INTEGRATIONS_GEMINI_API_KEY,
+  httpOptions: {
+    apiVersion: "",
+    baseUrl: process.env.AI_INTEGRATIONS_GEMINI_BASE_URL,
+  },
 });
 
 export interface ConversationTurn {
@@ -131,26 +134,30 @@ async function callLLM(
 ): Promise<string> {
   const startTime = Date.now();
   try {
-    const response = await openai.chat.completions.create({
-      model: "gpt-5-nano",
-      messages: [
-        { role: "system", content: systemPrompt },
-        ...messages,
-      ],
+    const geminiContents = [
+      { role: "user" as const, parts: [{ text: systemPrompt }] },
+      { role: "model" as const, parts: [{ text: "Understood. I will follow these instructions exactly." }] },
+      ...messages.map(m => ({
+        role: (m.role === "assistant" ? "model" : "user") as "user" | "model",
+        parts: [{ text: m.content }],
+      })),
+    ];
+
+    const response = await gemini.models.generateContent({
+      model: "gemini-2.5-flash",
+      contents: geminiContents,
     });
 
-    const choice = response.choices[0];
-    const raw = choice?.message?.content?.trim() || "";
+    const raw = response.text?.trim() || "";
     const elapsed = Date.now() - startTime;
-    const reasoning = (response.usage as any)?.completion_tokens_details?.reasoning_tokens || 0;
-    console.log(`[CALL-AI] LLM OK (${elapsed}ms) finish=${choice?.finish_reason} reasoning=${reasoning} len=${raw.length}: "${raw.substring(0, 120)}"`);
+    console.log(`[CALL-AI] Gemini OK (${elapsed}ms) len=${raw.length}: "${raw.substring(0, 120)}"`);
     if (!raw) {
-      console.warn(`[CALL-AI] Empty response. Full choice: ${JSON.stringify(choice)}`);
+      console.warn(`[CALL-AI] Empty response from Gemini`);
     }
     return raw.replace(/^["']|["']$/g, "").trim();
   } catch (err: any) {
     const elapsed = Date.now() - startTime;
-    console.error(`[CALL-AI] LLM ERROR (${elapsed}ms): ${err?.message}`);
+    console.error(`[CALL-AI] Gemini ERROR (${elapsed}ms): ${err?.message}`);
     return "";
   }
 }
