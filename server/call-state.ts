@@ -158,7 +158,7 @@ async function callLLM(
 export async function generateOpeningLine(state: CallState): Promise<string> {
   const result = await callLLM(
     state.systemPrompt,
-    [{ role: "user", content: "Generate your opening line for this call. Be warm and natural, 1-2 sentences." }]
+    [{ role: "user", content: "What would you say first when the person picks up the phone? Reply with ONLY the spoken words, nothing else. 1-2 sentences." }]
   );
 
   if (result && result.length > 5) return result;
