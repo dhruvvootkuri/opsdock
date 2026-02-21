@@ -173,9 +173,11 @@ export async function registerRoutes(
         return res.status(400).json({ message: "Daily call limit reached" });
       }
 
-      const nextTarget = campaign.targets.find(t => t.status === "pending");
+      const nextTarget = campaign.targets.find(t => t.status === "pending")
+        || campaign.targets.find(t => t.status === "voicemail" || t.status === "failed")
+        || campaign.targets.find(t => t.status === "negotiating");
       if (!nextTarget) {
-        return res.status(400).json({ message: "No pending targets" });
+        return res.status(400).json({ message: "All targets have been contacted. Add more targets or reset existing ones to try again." });
       }
 
       await storage.updateTargetStatus(nextTarget.id, "calling");
@@ -471,11 +473,10 @@ export async function registerRoutes(
 
       const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Gather input="speech" speechTimeout="auto" action="${gatherAction}" method="POST">
+  <Gather input="speech" speechTimeout="3" timeout="10" action="${gatherAction}" method="POST">
     ${buildSayTwiml(opening, audioUrl)}
   </Gather>
-  <Say voice="Polly.Joanna">I didn't hear anything. Thank you for your time. Goodbye!</Say>
-  <Hangup/>
+  <Redirect method="POST">${gatherAction}</Redirect>
 </Response>`;
 
       await updateLiveTranscript(state);
@@ -511,13 +512,19 @@ export async function registerRoutes(
       if (!speechResult || speechResult.trim() === "") {
         const baseUrl = getBaseUrl();
         const gatherAction = `${baseUrl}/api/twilio/gather?callSid=${encodeURIComponent(callSid)}`;
+        const silenceCount = state.turns.filter(t => t.role === "ai").length;
+        if (silenceCount > 3) {
+          res.set("Content-Type", "text/xml");
+          res.send(`<?xml version="1.0" encoding="UTF-8"?><Response><Say voice="Polly.Joanna">It seems like you might be busy. I'll let you go. Have a great day!</Say><Hangup/></Response>`);
+          return;
+        }
         res.set("Content-Type", "text/xml");
         res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Gather input="speech" speechTimeout="auto" action="${gatherAction}" method="POST">
-    <Say voice="Polly.Joanna">I'm sorry, I didn't catch that. Could you please repeat?</Say>
+  <Gather input="speech" speechTimeout="3" timeout="8" action="${gatherAction}" method="POST">
+    <Say voice="Polly.Joanna">Are you still there?</Say>
   </Gather>
-  <Say voice="Polly.Joanna">Thank you for your time. Goodbye!</Say>
+  <Say voice="Polly.Joanna">I'll try again another time. Have a great day!</Say>
   <Hangup/>
 </Response>`);
         return;
@@ -557,11 +564,10 @@ export async function registerRoutes(
 
       const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Gather input="speech" speechTimeout="auto" action="${gatherAction}" method="POST">
+  <Gather input="speech" speechTimeout="3" timeout="10" action="${gatherAction}" method="POST">
     ${buildSayTwiml(response, audioUrl)}
   </Gather>
-  <Say voice="Polly.Joanna">I didn't hear a response. Thank you for your time. Goodbye!</Say>
-  <Hangup/>
+  <Redirect method="POST">${gatherAction}</Redirect>
 </Response>`;
 
       res.set("Content-Type", "text/xml");

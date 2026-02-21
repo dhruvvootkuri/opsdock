@@ -200,65 +200,72 @@ export async function generateNextResponse(state: CallState, humanSpeech: string
   try {
     const systemPrompt = buildSystemPrompt(state);
 
-    const response = await openai.chat.completions.create({
+    const spokenResponse = await openai.chat.completions.create({
       model: "gpt-5-nano",
       messages: [
         {
           role: "system",
           content: `${systemPrompt}
 
-You must respond with ONLY a JSON object (no markdown, no code fences):
-{
-  "response": "what you say next on the call",
-  "isDone": false,
-  "actionNeeded": null,
-  "stepAdvance": false
-}
-
-- "response": Your next spoken line. Keep it SHORT (1-3 sentences). Be conversational.
-- "isDone": true ONLY when the call should end (goal achieved, clearly rejected, or natural goodbye).
-- "actionNeeded": Brief description if something needs the user's approval before proceeding (e.g., "Book venue for $500 on March 15"). Otherwise null.
-- "stepAdvance": true if this response moves past the current conversation milestone.`
+IMPORTANT: Reply with ONLY the words you would speak on the phone. No JSON, no formatting, no stage directions, no quotation marks. Just your next spoken line.
+Keep it to 1-3 sentences. Be conversational and natural.
+If the goal has been achieved or the person has clearly said no, end with a natural goodbye.`,
         },
         ...conversationHistory,
       ],
-      max_completion_tokens: 250,
+      max_completion_tokens: 200,
     });
 
-    const content = response.choices[0]?.message?.content || "";
-    const cleaned = content.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
+    let aiText = (spokenResponse.choices[0]?.message?.content || "").trim();
 
-    console.log(`[CALL-AI] Response generated: "${cleaned.substring(0, 100)}..."`);
-
-    try {
-      const parsed = JSON.parse(cleaned);
-      const aiResponse = parsed.response || "I see, let me think about that for a moment.";
-      
-      state.turns.push({ role: "ai", text: aiResponse, timestamp: Date.now() });
-      if (parsed.stepAdvance) state.currentStep++;
-      
-      if (state.turns.length >= state.maxTurns * 2) {
-        return { response: aiResponse + " Well, I appreciate your time! I'll follow up if needed. Have a great day!", isDone: true, actionNeeded: parsed.actionNeeded || null };
-      }
-
-      return {
-        response: aiResponse,
-        isDone: parsed.isDone === true,
-        actionNeeded: parsed.actionNeeded || null,
-      };
-    } catch {
-      let fallback = cleaned || "That's great, thanks for letting me know.";
-      if (fallback.startsWith("{") || fallback.startsWith("[")) {
-        fallback = "Got it, thanks for that information.";
-      }
-      state.turns.push({ role: "ai", text: fallback, timestamp: Date.now() });
-      return { response: fallback, isDone: false, actionNeeded: null };
+    aiText = aiText.replace(/^["']|["']$/g, "").trim();
+    if (aiText.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(aiText);
+        aiText = parsed.response || parsed.text || parsed.message || aiText;
+      } catch {}
     }
+
+    if (!aiText || aiText.length < 3) {
+      aiText = "Sorry, could you say that again?";
+    }
+
+    console.log(`[CALL-AI] Spoken response: "${aiText.substring(0, 100)}"`);
+
+    state.turns.push({ role: "ai", text: aiText, timestamp: Date.now() });
+
+    if (state.turns.length >= state.maxTurns * 2) {
+      return { response: aiText + " Well, it was great talking to you. Have a wonderful day!", isDone: true, actionNeeded: null };
+    }
+
+    const goodbyePatterns = /\b(goodbye|bye|take care|have a (great|good|wonderful|nice) day|talk (to you )?later|thanks for your time)\b/i;
+    const isDone = goodbyePatterns.test(aiText);
+
+    let actionNeeded: string | null = null;
+    const actionPatterns = /\b(book|reserve|confirm|order|schedule|commit)\b/i;
+    if (actionPatterns.test(aiText) && actionPatterns.test(humanSpeech)) {
+      try {
+        const actionCheck = await openai.chat.completions.create({
+          model: "gpt-5-nano",
+          messages: [
+            { role: "system", content: `Based on this conversation, has something been agreed upon that needs human approval (a booking, order, commitment, etc.)? If yes, respond with a brief description of what needs approval. If no, respond with just "no".` },
+            { role: "user", content: getTranscriptText(state) },
+          ],
+          max_completion_tokens: 100,
+        });
+        const actionResult = (actionCheck.choices[0]?.message?.content || "").trim();
+        if (actionResult.toLowerCase() !== "no" && actionResult.length > 3) {
+          actionNeeded = actionResult;
+        }
+      } catch {}
+    }
+
+    return { response: aiText, isDone, actionNeeded };
   } catch (err: any) {
     console.error("[CALL-AI] Error generating response:", err?.message);
-    const fallback = "I appreciate your time. Let me get back to you on that. Have a great day!";
+    const fallback = "I'm sorry, I missed that. Could you say that again?";
     state.turns.push({ role: "ai", text: fallback, timestamp: Date.now() });
-    return { response: fallback, isDone: true, actionNeeded: null };
+    return { response: fallback, isDone: false, actionNeeded: null };
   }
 }
 
