@@ -2,7 +2,7 @@ import type { Express } from "express";
 import { createServer, type Server } from "http";
 import { storage } from "./storage";
 import { insertCampaignSchema, insertPlaybookSchema } from "@shared/schema";
-import { generateCallPlan, generateTargets, simulateCall, generateScript } from "./campaign-engine";
+import { generateCallPlanWithAI, generateTargetsWithAI, generateMoreTargetsWithAI, simulateCallWithAI, generateScript, generateCallPlan, generateTargets } from "./campaign-engine";
 import { z } from "zod";
 import OpenAI from "openai";
 import { isTwilioConfigured, makeCall, getTwilioFromPhoneNumber } from "./twilio-client";
@@ -55,7 +55,14 @@ export async function registerRoutes(
       const parsed = insertCampaignSchema.parse(req.body);
       const campaign = await storage.createCampaign(parsed);
 
-      const plan = generateCallPlan(campaign.workflowType, campaign.goal);
+      let plan;
+      try {
+        plan = await generateCallPlanWithAI(campaign.workflowType, campaign.goal, campaign.constraints);
+      } catch (planErr: any) {
+        console.log("[CAMPAIGN] Call plan generation error:", planErr?.message);
+        plan = [];
+      }
+      console.log("[CAMPAIGN] Generated call plan with", plan.length, "steps");
       for (const step of plan) {
         await storage.createCallPlanStep({
           campaignId: campaign.id,
@@ -63,7 +70,14 @@ export async function registerRoutes(
         });
       }
 
-      const targets = generateTargets(campaign.workflowType, campaign.goal);
+      let targets;
+      try {
+        targets = await generateTargetsWithAI(campaign.workflowType, campaign.goal, campaign.constraints);
+      } catch (targetErr: any) {
+        console.log("[CAMPAIGN] Target generation error:", targetErr?.message);
+        targets = [];
+      }
+      console.log("[CAMPAIGN] Generated", targets.length, "targets");
       for (const target of targets) {
         await storage.createTarget({
           campaignId: campaign.id,
@@ -123,8 +137,16 @@ export async function registerRoutes(
       if (!campaign) return res.status(404).json({ message: "Campaign not found" });
 
       const hour = new Date().getHours();
-      if (hour < campaign.callHoursStart || hour >= campaign.callHoursEnd) {
-        return res.status(400).json({ message: "Outside of call hours" });
+      const outsideHours = hour < campaign.callHoursStart || hour >= campaign.callHoursEnd;
+      const forceCall = req.body?.force === true;
+      if (outsideHours && !forceCall) {
+        return res.status(400).json({ 
+          message: "Outside of call hours",
+          callHoursStart: campaign.callHoursStart,
+          callHoursEnd: campaign.callHoursEnd,
+          currentHour: hour,
+          canForce: true,
+        });
       }
 
       const todayCalls = campaign.timeline.filter(e => {
@@ -187,7 +209,7 @@ export async function registerRoutes(
         }
       }
 
-      const result = simulateCall(campaign.workflowType, nextTarget.name);
+      const result = await simulateCallWithAI(campaign.workflowType, nextTarget.name, campaign.goal, campaign.constraints);
 
       await storage.updateTargetStatus(nextTarget.id, result.targetStatus);
 
@@ -246,7 +268,9 @@ export async function registerRoutes(
       const campaign = await storage.getCampaign(id);
       if (!campaign) return res.status(404).json({ message: "Campaign not found" });
 
-      const newTargets = generateTargets(campaign.workflowType, campaign.goal, true);
+      const existing = await storage.getCampaignWithRelations(id);
+      const existingNames = existing?.targets.map(t => t.name) || [];
+      const newTargets = await generateMoreTargetsWithAI(campaign.workflowType, campaign.goal, campaign.constraints, existingNames);
       for (const target of newTargets) {
         await storage.createTarget({
           campaignId: id,

@@ -5,7 +5,6 @@ import {
   DialogFooter, DialogHeader, DialogTitle
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
@@ -24,7 +23,7 @@ export function NewCampaignDialog({ open, onOpenChange, onCampaignCreated }: New
   const { toast } = useToast();
   const [goal, setGoal] = useState("");
   const [constraints, setConstraints] = useState("");
-  const [workflowType, setWorkflowType] = useState("venue");
+  const [workflowType, setWorkflowType] = useState("custom");
   const [maxCalls, setMaxCalls] = useState([10]);
   const [callHoursStart, setCallHoursStart] = useState(9);
   const [callHoursEnd, setCallHoursEnd] = useState(17);
@@ -58,6 +57,26 @@ export function NewCampaignDialog({ open, onOpenChange, onCampaignCreated }: New
     venue: "Book a 30-person venue in Berkeley under $4,000 for March 20",
     internship: "Reach out to 15 tech companies in SF for summer internship positions",
     food: "Order catering for 50 people, Mediterranean cuisine, under $500",
+    sales: "Contact 20 potential clients about our new SaaS product for small businesses",
+    support: "Follow up with customers who reported issues in the last week",
+    research: "Survey 10 restaurants in downtown about their delivery partnership interest",
+    appointment: "Schedule dental checkup appointments for 5 family members next week",
+    survey: "Call 25 attendees from last month's conference for feedback on their experience",
+    procurement: "Source quotes for 100 office chairs from 5 suppliers, budget under $15,000",
+    custom: "Describe any goal — OpsDock will build a call plan for it automatically",
+  };
+
+  const CONSTRAINT_PLACEHOLDERS: Record<string, string> = {
+    venue: "Must have AV equipment, parking, wheelchair accessible",
+    internship: "Prefer paid positions, flexible on remote vs in-office",
+    food: "Need vegetarian options, delivery by 6 PM, allergen-free",
+    sales: "Only contact companies with 10-50 employees, avoid competitors",
+    support: "Be empathetic, offer 20% discount if needed to retain",
+    research: "Keep calls under 5 minutes, record preferences for analysis",
+    appointment: "Mornings preferred, need availability within 2 weeks",
+    survey: "Ask about satisfaction, likelihood to return, and suggestions",
+    procurement: "Need bulk pricing, delivery within 30 days, warranty required",
+    custom: "Any requirements, preferences, or limits for the calls",
   };
 
   return (
@@ -79,15 +98,22 @@ export function NewCampaignDialog({ open, onOpenChange, onCampaignCreated }: New
 
         <div className="space-y-4 py-2">
           <div className="space-y-2">
-            <Label>Workflow Type</Label>
+            <Label>Campaign Type</Label>
             <Select value={workflowType} onValueChange={setWorkflowType}>
               <SelectTrigger data-testid="select-campaign-workflow">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="venue">Venue Hunter + Negotiation</SelectItem>
-                <SelectItem value="internship">Internship Outreach Sprint</SelectItem>
-                <SelectItem value="food">Food Order Operator</SelectItem>
+                <SelectItem value="custom">Custom (Any Goal)</SelectItem>
+                <SelectItem value="venue">Venue Booking</SelectItem>
+                <SelectItem value="internship">Internship Outreach</SelectItem>
+                <SelectItem value="food">Food & Catering</SelectItem>
+                <SelectItem value="sales">Sales & Lead Gen</SelectItem>
+                <SelectItem value="support">Customer Support</SelectItem>
+                <SelectItem value="research">Market Research</SelectItem>
+                <SelectItem value="appointment">Appointment Setting</SelectItem>
+                <SelectItem value="survey">Survey & Feedback</SelectItem>
+                <SelectItem value="procurement">Procurement & Purchasing</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -106,10 +132,10 @@ export function NewCampaignDialog({ open, onOpenChange, onCampaignCreated }: New
           </div>
 
           <div className="space-y-2">
-            <Label htmlFor="campaign-constraints">Constraints</Label>
+            <Label htmlFor="campaign-constraints">Constraints & Preferences</Label>
             <Textarea
               id="campaign-constraints"
-              placeholder="e.g., Must have parking, AV equipment, wheelchair accessible..."
+              placeholder={CONSTRAINT_PLACEHOLDERS[workflowType]}
               value={constraints}
               onChange={(e) => setConstraints(e.target.value)}
               data-testid="input-campaign-constraints"
@@ -184,7 +210,7 @@ export function NewCampaignDialog({ open, onOpenChange, onCampaignCreated }: New
           </Button>
           <Button
             onClick={() => mutation.mutate()}
-            disabled={!goal || !constraints || mutation.isPending}
+            disabled={!goal || mutation.isPending}
             data-testid="button-create-campaign"
           >
             <Rocket className="w-3.5 h-3.5 mr-1.5" />

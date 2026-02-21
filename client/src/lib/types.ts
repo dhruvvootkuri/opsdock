@@ -1,12 +1,19 @@
 export type CampaignStatus = "planning" | "active" | "paused" | "completed";
 export type TargetStatus = "pending" | "calling" | "called" | "success" | "failed" | "negotiating" | "voicemail";
 export type ApprovalStatus = "pending" | "approved" | "rejected";
-export type WorkflowType = "venue" | "internship" | "food";
+export type WorkflowType = "venue" | "internship" | "food" | "sales" | "support" | "research" | "appointment" | "survey" | "procurement" | "custom";
 
 export const WORKFLOW_LABELS: Record<WorkflowType, string> = {
-  venue: "Venue Hunter",
+  venue: "Venue Booking",
   internship: "Internship Outreach",
-  food: "Food Order Operator",
+  food: "Food & Catering",
+  sales: "Sales & Lead Gen",
+  support: "Customer Support",
+  research: "Market Research",
+  appointment: "Appointment Setting",
+  survey: "Survey & Feedback",
+  procurement: "Procurement & Purchasing",
+  custom: "Custom Campaign",
 };
 
 export const TARGET_STATUS_COLORS: Record<string, string> = {
@@ -26,4 +33,5 @@ export const APPROVAL_ACTIONS: Record<string, { label: string; variant: "default
   escalate: { label: "Escalate to User", variant: "destructive" },
   approve_order: { label: "Approve Order", variant: "default" },
   negotiate: { label: "Negotiate", variant: "secondary" },
+  approve_action: { label: "Approve Action", variant: "default" },
 };

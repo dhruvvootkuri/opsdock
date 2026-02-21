@@ -1,9 +1,10 @@
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import {
-  Play, Pause, Phone, Settings, GraduationCap,
+  Play, Phone, Settings, GraduationCap,
   Zap, Building2, Briefcase, Utensils, Rocket,
-  AlertTriangle, Clock
+  AlertTriangle, Clock, MessageSquare, ShoppingCart,
+  HeartHandshake, Search, Megaphone, Wrench
 } from "lucide-react";
 import type { Campaign } from "@shared/schema";
 import { WORKFLOW_LABELS, type WorkflowType } from "@/lib/types";
@@ -23,6 +24,13 @@ const WORKFLOW_ICONS: Record<string, typeof Building2> = {
   venue: Building2,
   internship: Briefcase,
   food: Utensils,
+  sales: Megaphone,
+  support: HeartHandshake,
+  research: Search,
+  appointment: Clock,
+  survey: MessageSquare,
+  procurement: ShoppingCart,
+  custom: Wrench,
 };
 
 const STATUS_STYLES: Record<string, { bg: string; text: string; label: string }> = {
@@ -66,7 +74,7 @@ export function CampaignHeader({
             <div className="w-px h-6 bg-border" />
             <div className="flex items-center gap-2">
               {(() => {
-                const Icon = WORKFLOW_ICONS[campaign.workflowType] || Building2;
+                const Icon = WORKFLOW_ICONS[campaign.workflowType] || Wrench;
                 return <Icon className="w-4 h-4 text-muted-foreground" />;
               })()}
               <span className="text-sm font-medium truncate max-w-[200px]" data-testid="text-campaign-goal">
@@ -110,11 +118,11 @@ export function CampaignHeader({
           <Button
             size="sm"
             onClick={onRunNextCall}
-            disabled={isOutsideCallHours || isAtCallLimit || isRunning}
+            disabled={isAtCallLimit || isRunning}
             data-testid="button-run-next-call"
           >
             <Phone className="w-3.5 h-3.5 mr-1.5" />
-            {isRunning ? "Calling..." : "Run Next Call"}
+            {isRunning ? "Calling..." : isOutsideCallHours ? "Run Call (After Hours)" : "Run Next Call"}
           </Button>
         )}
 

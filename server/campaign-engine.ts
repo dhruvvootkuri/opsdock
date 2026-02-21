@@ -1,201 +1,310 @@
-const VENUE_TARGETS = [
-  { name: "Berkeley Community Center", phone: "+15101234567", details: "$3,500 for 50-person hall, AV available", priority: 1 },
-  { name: "The Hillside Club", phone: "+15102345678", details: "$4,200 for main hall, outdoor patio included", priority: 2 },
-  { name: "David Brower Center", phone: "+15103456789", details: "$3,800 for conference room, eco-friendly", priority: 3 },
-  { name: "UC Berkeley Faculty Club", phone: "+15104567890", details: "$4,500 for Heyns Room, campus location", priority: 4 },
-  { name: "Freight & Salvage", phone: "+15105678901", details: "$2,800 for performance space, 200 capacity", priority: 5 },
-];
+import OpenAI from "openai";
 
-const VENUE_TARGETS_EXTRA = [
-  { name: "Hotel Shattuck Plaza", phone: "+15106789012", details: "$5,000 for ballroom, full catering", priority: 6 },
-  { name: "Brazilian Room", phone: "+15107890123", details: "$3,200 for outdoor venue, Tilden Park", priority: 7 },
-  { name: "Anna Head Alumnae Hall", phone: "+15108901234", details: "$2,500 for historic hall, limited AV", priority: 8 },
-];
+const openai = new OpenAI({
+  apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
+  baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL,
+});
 
-const INTERNSHIP_TARGETS = [
-  { name: "Stripe", phone: "+14151234567", details: "Software Engineering Intern, Summer 2025", priority: 1 },
-  { name: "Scale AI", phone: "+14152345678", details: "ML Engineering Intern, Bay Area", priority: 2 },
-  { name: "Anthropic", phone: "+14153456789", details: "Research Intern, SF Office", priority: 3 },
-  { name: "Notion", phone: "+14154567890", details: "Product Engineering Intern, SF", priority: 4 },
-  { name: "Figma", phone: "+14155678901", details: "Design Engineering Intern, SF", priority: 5 },
-];
-
-const INTERNSHIP_TARGETS_EXTRA = [
-  { name: "Vercel", phone: "+14156789012", details: "Frontend Engineering Intern, Remote", priority: 6 },
-  { name: "Linear", phone: "+14157890123", details: "Full Stack Engineering Intern, SF", priority: 7 },
-  { name: "Replit", phone: "+14158901234", details: "Product Engineering Intern, Foster City", priority: 8 },
-];
-
-const FOOD_TARGETS = [
-  { name: "Chez Panisse Catering", phone: "+15101112222", details: "Mediterranean cuisine, $15/person min", priority: 1 },
-  { name: "Gregoire Restaurant", phone: "+15102223333", details: "French cuisine, $12/person, pickup/delivery", priority: 2 },
-  { name: "La Note", phone: "+15103334444", details: "Provencal brunch catering, $18/person", priority: 3 },
-  { name: "Comal Restaurant", phone: "+15104445555", details: "Mexican cuisine, $10/person, large orders", priority: 4 },
-  { name: "Ippuku", phone: "+15105556666", details: "Japanese izakaya, $14/person, custom menus", priority: 5 },
-];
-
-const FOOD_TARGETS_EXTRA = [
-  { name: "Great China", phone: "+15106667777", details: "Chinese cuisine, $9/person, family style", priority: 6 },
-  { name: "Angeline's Louisiana Kitchen", phone: "+15107778888", details: "Southern, $13/person, party platters", priority: 7 },
-];
-
-export function generateTargets(workflowType: string, _goal: string, extra = false): Array<{name: string; phone: string; details: string; status: string; priority: number}> {
-  const targetSets: Record<string, typeof VENUE_TARGETS> = {
-    venue: extra ? VENUE_TARGETS_EXTRA : VENUE_TARGETS,
-    internship: extra ? INTERNSHIP_TARGETS_EXTRA : INTERNSHIP_TARGETS,
-    food: extra ? FOOD_TARGETS_EXTRA : FOOD_TARGETS,
-  };
-  const targets = targetSets[workflowType] || targetSets.venue;
-  return targets.map(t => ({ ...t, status: "pending" }));
+export async function generateTargetsWithAI(workflowType: string, goal: string, constraints: string): Promise<Array<{name: string; phone: string; details: string; status: string; priority: number}>> {
+  try {
+    const response = await openai.chat.completions.create({
+      model: "gpt-5-nano",
+      messages: [
+        {
+          role: "system",
+          content: `Generate 5 realistic business/contact names for a calling campaign. Return ONLY a JSON array of objects with "name" and "details" fields. No markdown fences.`
+        },
+        {
+          role: "user",
+          content: `Campaign type: ${workflowType}. Goal: ${goal}. Constraints: ${constraints}. Generate 5 targets as JSON array with "name" and "details" fields only.`
+        }
+      ],
+      max_completion_tokens: 500,
+    });
+    const content = response.choices[0]?.message?.content || "";
+    console.log("[AI-TARGETS] Raw:", content.slice(0, 300));
+    const cleaned = content.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
+    
+    if (cleaned.startsWith("[")) {
+      const targets = JSON.parse(cleaned);
+      if (Array.isArray(targets) && targets.length > 0) {
+        return targets.map((t: any, i: number) => ({
+          name: t.name || `Target ${i + 1}`,
+          phone: t.phone || generateFakePhone(i),
+          details: t.details || "Contact for outreach",
+          status: "pending",
+          priority: i + 1,
+        }));
+      }
+    }
+    
+    const lines = cleaned.split("\n").filter(l => l.trim().length > 5);
+    if (lines.length > 0) {
+      return lines.slice(0, 5).map((line, i) => ({
+        name: line.replace(/^\d+[\.\)]\s*/, "").replace(/^[-*]\s*/, "").split(" - ")[0].trim().slice(0, 60),
+        phone: generateFakePhone(i),
+        details: line.split(" - ").slice(1).join(" - ").trim() || `Contact for: ${goal.slice(0, 50)}`,
+        status: "pending",
+        priority: i + 1,
+      }));
+    }
+    
+    return generateTargetsFallback(workflowType, goal);
+  } catch (err: any) {
+    console.log("[AI-TARGETS] Error:", err?.message || String(err));
+    return generateTargetsFallback(workflowType, goal);
+  }
 }
 
-export function generateCallPlan(workflowType: string, _goal: string): Array<{stepOrder: number; action: string; condition: string | null; fallback: string | null}> {
-  const plans: Record<string, Array<{stepOrder: number; action: string; condition: string | null; fallback: string | null}>> = {
-    venue: [
-      { stepOrder: 1, action: "Call venue to check availability", condition: null, fallback: null },
-      { stepOrder: 2, action: "Confirm date and capacity", condition: "Available for date", fallback: "Ask for alternative dates" },
-      { stepOrder: 3, action: "Request pricing quote", condition: "Capacity meets requirements", fallback: "Ask about flexible layouts" },
-      { stepOrder: 4, action: "Negotiate if over budget", condition: "Price exceeds budget", fallback: "Ask about off-peak discounts" },
-      { stepOrder: 5, action: "Request hold or provisional booking", condition: "Price is acceptable", fallback: "Escalate to user for approval" },
-      { stepOrder: 6, action: "Confirm booking details", condition: "Hold confirmed", fallback: "Follow up next business day" },
-    ],
-    internship: [
-      { stepOrder: 1, action: "Call company HR / recruiting line", condition: null, fallback: null },
-      { stepOrder: 2, action: "Ask about internship openings", condition: "Reached HR department", fallback: "Leave voicemail with callback number" },
-      { stepOrder: 3, action: "Request application details", condition: "Positions available", fallback: "Ask to be notified when openings arise" },
-      { stepOrder: 4, action: "Ask about timeline and deadlines", condition: "Application process shared", fallback: "Request email with details" },
-      { stepOrder: 5, action: "Express interest and request interview", condition: "Deadline not passed", fallback: "Ask about next intake cycle" },
-      { stepOrder: 6, action: "Follow up with thank you", condition: "Positive response", fallback: "Escalate to user" },
-    ],
-    food: [
-      { stepOrder: 1, action: "Call restaurant about catering", condition: null, fallback: null },
-      { stepOrder: 2, action: "Confirm cuisine and group size capacity", condition: "Catering available", fallback: "Ask about partial catering or pickup" },
-      { stepOrder: 3, action: "Request per-person pricing", condition: "Can handle group size", fallback: "Ask about menu substitutions" },
-      { stepOrder: 4, action: "Discuss menu customization", condition: "Price within budget", fallback: "Negotiate for simpler menu options" },
-      { stepOrder: 5, action: "Confirm delivery logistics", condition: "Menu agreed", fallback: "Ask about pickup alternative" },
-      { stepOrder: 6, action: "Place order with approval", condition: "All details confirmed", fallback: "Escalate for user approval" },
-    ],
-  };
+function generateFakePhone(index: number): string {
+  const areaCodes = ["415", "510", "650", "408", "628", "925", "707", "831"];
+  const area = areaCodes[index % areaCodes.length];
+  const num = String(1000000 + Math.floor(Math.random() * 8999999));
+  return `+1${area}${num.slice(0, 7)}`;
+}
 
-  return plans[workflowType] || plans.venue;
+function generateTargetsFallback(workflowType: string, goal: string): Array<{name: string; phone: string; details: string; status: string; priority: number}> {
+  const goalLower = goal.toLowerCase();
+  
+  if (workflowType === "venue" || goalLower.includes("venue") || goalLower.includes("book") || goalLower.includes("space") || goalLower.includes("room")) {
+    return [
+      { name: "City Conference Center", phone: generateFakePhone(0), details: "Large event space, AV equipped", status: "pending", priority: 1 },
+      { name: "The Grand Hall", phone: generateFakePhone(1), details: "Historic venue, premium location", status: "pending", priority: 2 },
+      { name: "Community Event Space", phone: generateFakePhone(2), details: "Affordable, flexible layout", status: "pending", priority: 3 },
+      { name: "Park View Banquet Room", phone: generateFakePhone(3), details: "Scenic views, catering available", status: "pending", priority: 4 },
+      { name: "The Modern Loft", phone: generateFakePhone(4), details: "Contemporary space, downtown", status: "pending", priority: 5 },
+    ];
+  }
+  
+  if (workflowType === "food" || goalLower.includes("cater") || goalLower.includes("food") || goalLower.includes("restaurant")) {
+    return [
+      { name: "Fresh Kitchen Catering", phone: generateFakePhone(0), details: "Full-service catering, diverse menu", status: "pending", priority: 1 },
+      { name: "Urban Bites", phone: generateFakePhone(1), details: "Modern cuisine, group orders", status: "pending", priority: 2 },
+      { name: "Garden Fresh Meals", phone: generateFakePhone(2), details: "Farm-to-table, dietary options", status: "pending", priority: 3 },
+      { name: "Flavor House Restaurant", phone: generateFakePhone(3), details: "Popular local spot, bulk orders", status: "pending", priority: 4 },
+      { name: "The Daily Table", phone: generateFakePhone(4), details: "Budget-friendly, large groups", status: "pending", priority: 5 },
+    ];
+  }
+  
+  if (workflowType === "internship" || goalLower.includes("intern") || goalLower.includes("job") || goalLower.includes("hiring")) {
+    return [
+      { name: "Tech Innovations Inc", phone: generateFakePhone(0), details: "Software engineering positions", status: "pending", priority: 1 },
+      { name: "Digital Solutions Co", phone: generateFakePhone(1), details: "Multiple departments hiring", status: "pending", priority: 2 },
+      { name: "Future Labs", phone: generateFakePhone(2), details: "Research and development roles", status: "pending", priority: 3 },
+      { name: "Startup Hub", phone: generateFakePhone(3), details: "Fast-growing, diverse roles", status: "pending", priority: 4 },
+      { name: "Enterprise Systems", phone: generateFakePhone(4), details: "Enterprise software, structured program", status: "pending", priority: 5 },
+    ];
+  }
+  
+  return [
+    { name: "Contact 1", phone: generateFakePhone(0), details: `Primary contact for: ${goal.slice(0, 60)}`, status: "pending", priority: 1 },
+    { name: "Contact 2", phone: generateFakePhone(1), details: `Secondary option for: ${goal.slice(0, 60)}`, status: "pending", priority: 2 },
+    { name: "Contact 3", phone: generateFakePhone(2), details: `Alternative for: ${goal.slice(0, 60)}`, status: "pending", priority: 3 },
+    { name: "Contact 4", phone: generateFakePhone(3), details: `Additional option for: ${goal.slice(0, 60)}`, status: "pending", priority: 4 },
+    { name: "Contact 5", phone: generateFakePhone(4), details: `Backup contact for: ${goal.slice(0, 60)}`, status: "pending", priority: 5 },
+  ];
+}
+
+export async function generateMoreTargetsWithAI(workflowType: string, goal: string, constraints: string, existingNames: string[]): Promise<Array<{name: string; phone: string; details: string; status: string; priority: number}>> {
+  try {
+    const response = await openai.chat.completions.create({
+      model: "gpt-5-nano",
+      messages: [
+        {
+          role: "system",
+          content: `Generate 3 MORE business/contact names different from the existing ones. Return ONLY a JSON array with "name" and "details" fields. No markdown.`
+        },
+        {
+          role: "user",
+          content: `Goal: ${goal}. Existing: ${existingNames.join(", ")}. Generate 3 new different targets as JSON.`
+        }
+      ],
+      max_completion_tokens: 300,
+    });
+    const content = response.choices[0]?.message?.content || "";
+    const cleaned = content.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
+    const startPriority = existingNames.length + 1;
+    
+    if (cleaned.startsWith("[")) {
+      const targets = JSON.parse(cleaned);
+      if (Array.isArray(targets) && targets.length > 0) {
+        return targets.map((t: any, i: number) => ({
+          name: t.name || `New Contact ${startPriority + i}`,
+          phone: t.phone || generateFakePhone(startPriority + i),
+          details: t.details || "Additional contact",
+          status: "pending",
+          priority: startPriority + i,
+        }));
+      }
+    }
+    
+    return [
+      { name: `Additional Contact ${startPriority}`, phone: generateFakePhone(startPriority), details: `Extra option for: ${goal.slice(0, 50)}`, status: "pending", priority: startPriority },
+      { name: `Additional Contact ${startPriority + 1}`, phone: generateFakePhone(startPriority + 1), details: `Extra option for: ${goal.slice(0, 50)}`, status: "pending", priority: startPriority + 1 },
+      { name: `Additional Contact ${startPriority + 2}`, phone: generateFakePhone(startPriority + 2), details: `Extra option for: ${goal.slice(0, 50)}`, status: "pending", priority: startPriority + 2 },
+    ];
+  } catch {
+    const startPriority = existingNames.length + 1;
+    return [
+      { name: `Additional Contact ${startPriority}`, phone: generateFakePhone(startPriority), details: `Extra option for: ${goal.slice(0, 50)}`, status: "pending", priority: startPriority },
+      { name: `Additional Contact ${startPriority + 1}`, phone: generateFakePhone(startPriority + 1), details: `Extra option for: ${goal.slice(0, 50)}`, status: "pending", priority: startPriority + 1 },
+    ];
+  }
+}
+
+export async function generateCallPlanWithAI(workflowType: string, goal: string, constraints: string): Promise<Array<{stepOrder: number; action: string; condition: string | null; fallback: string | null}>> {
+  try {
+    const response = await openai.chat.completions.create({
+      model: "gpt-5-nano",
+      messages: [
+        {
+          role: "system",
+          content: `Generate a 6-step phone call plan as a JSON array. Each step has: stepOrder, action, condition, fallback. No markdown.`
+        },
+        {
+          role: "user",
+          content: `Create a call plan for: ${goal}. Type: ${workflowType}. Constraints: ${constraints}.`
+        }
+      ],
+      max_completion_tokens: 500,
+    });
+    const content = response.choices[0]?.message?.content || "";
+    console.log("[AI-PLAN] Raw:", content.slice(0, 300));
+    const cleaned = content.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
+    
+    if (cleaned.startsWith("[")) {
+      const plan = JSON.parse(cleaned);
+      if (Array.isArray(plan) && plan.length > 0) {
+        return plan.map((s: any, i: number) => ({
+          stepOrder: s.stepOrder || i + 1,
+          action: s.action || `Step ${i + 1}`,
+          condition: s.condition || null,
+          fallback: s.fallback || null,
+        }));
+      }
+    }
+    
+    return generateCallPlanFallback(workflowType, goal);
+  } catch (err: any) {
+    console.log("[AI-PLAN] Error:", err?.message || err);
+    return generateCallPlanFallback(workflowType, goal);
+  }
+}
+
+function generateCallPlanFallback(_workflowType: string, goal: string): Array<{stepOrder: number; action: string; condition: string | null; fallback: string | null}> {
+  const goalShort = goal.slice(0, 60);
+  return [
+    { stepOrder: 1, action: "Call and introduce yourself and purpose", condition: null, fallback: null },
+    { stepOrder: 2, action: `Explain the goal: ${goalShort}`, condition: "Reached the right person", fallback: "Ask to be transferred or leave a message" },
+    { stepOrder: 3, action: "Ask about availability and options", condition: "Person is interested", fallback: "Request callback at better time" },
+    { stepOrder: 4, action: "Discuss details, pricing, and requirements", condition: "Options available", fallback: "Ask about alternatives" },
+    { stepOrder: 5, action: "Negotiate terms if needed", condition: "Initial terms shared", fallback: "Ask about flexibility or discounts" },
+    { stepOrder: 6, action: "Confirm arrangement and get approval", condition: "Terms acceptable", fallback: "Escalate to user for decision" },
+  ];
 }
 
 export function generateScript(workflowType: string, goal: string): string {
-  const scripts: Record<string, string> = {
-    venue: `Hi, my name is [Agent Name] calling on behalf of [Client]. I'm reaching out about booking a venue for an upcoming event.\n\nWe're looking for a space that can accommodate 30 people on March 20th, with our budget around $4,000.\n\nCould you let me know about availability and pricing? We'd also need [specific requirements from goal].\n\nIf the price is above our budget, we're flexible on some details and would love to discuss options.\n\nThank you for your time!`,
-    internship: `Hello, I'm calling to inquire about internship opportunities at your company.\n\nI'm representing a candidate interested in [role type] positions for the upcoming term.\n\nCould you direct me to the right person in recruiting, or let me know the best way to apply?\n\nWe'd love to learn about your timeline and any open positions.\n\nThank you!`,
-    food: `Hi there! I'm calling about catering for an upcoming event.\n\nWe have a group of about 50 people and are looking for [cuisine type] cuisine within a budget of $500.\n\nCould you share your catering menu and per-person pricing?\n\nWe're open to menu suggestions and would love to discuss customization options.\n\nThank you!`,
-  };
-  return scripts[workflowType] || scripts.venue;
+  return `Hi, my name is [Agent] calling on behalf of [Client]. I'm reaching out regarding: ${goal}.\n\nCould you help me with this? I'd love to discuss the details and see if we can work something out.\n\nThank you for your time!`;
 }
 
-const CALL_OUTCOMES = {
-  venue: [
+export async function simulateCallWithAI(workflowType: string, targetName: string, goal: string, constraints: string): Promise<{
+  outcome: string;
+  eventType: string;
+  targetStatus: string;
+  details: string;
+  transcript: string | null;
+  recommendation: string;
+  approval: { actionType: string; description: string } | null;
+}> {
+  try {
+    const response = await openai.chat.completions.create({
+      model: "gpt-5-nano",
+      messages: [
+        {
+          role: "system",
+          content: `Simulate a phone call to "${targetName}" about: "${goal}". Return JSON with: outcome (short text), eventType ("call_ended" or "voicemail"), targetStatus ("success" or "negotiating" or "voicemail" or "failed"), details (1-2 sentences), transcript (dialog format), recommendation (1 sentence), approval (object with actionType and description, or null). No markdown.`
+        },
+        {
+          role: "user",
+          content: `Call ${targetName}. Goal: ${goal}. Constraints: ${constraints}.`
+        }
+      ],
+      max_completion_tokens: 500,
+    });
+    const content = response.choices[0]?.message?.content || "";
+    console.log("[AI-SIM] Raw:", content.slice(0, 300));
+    const cleaned = content.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
+    
+    if (cleaned.startsWith("{")) {
+      const result = JSON.parse(cleaned);
+      if (result.outcome && result.targetStatus) {
+        return {
+          outcome: result.outcome,
+          eventType: result.eventType || "call_ended",
+          targetStatus: result.targetStatus,
+          details: result.details || `Called ${targetName} about ${goal.slice(0, 50)}`,
+          transcript: result.transcript || null,
+          recommendation: result.recommendation || "Review the result.",
+          approval: result.approval || null,
+        };
+      }
+    }
+    
+    return simulateCallFallback(targetName, goal);
+  } catch (err: any) {
+    console.log("[AI-SIM] Error:", err?.message || String(err));
+    return simulateCallFallback(targetName, goal);
+  }
+}
+
+function simulateCallFallback(targetName: string, goal: string): {
+  outcome: string;
+  eventType: string;
+  targetStatus: string;
+  details: string;
+  transcript: string | null;
+  recommendation: string;
+  approval: { actionType: string; description: string } | null;
+} {
+  const outcomes = [
     {
-      outcome: "Available and within budget",
+      outcome: "Connected - positive response",
       eventType: "call_ended",
       targetStatus: "success",
-      details: "Venue available on requested date. Quoted $3,200 for full hall rental including AV setup. 30-person capacity confirmed.",
-      transcript: "Agent: Hi, I'm calling about booking your venue for March 20th.\nVenue: Let me check... Yes, we have availability that day.\nAgent: Great! We need space for about 30 people. What's the pricing?\nVenue: For our main hall with AV, it would be $3,200 for the day.\nAgent: That's within our budget. Can we put a hold on it?\nVenue: Absolutely! I'll send over the booking form.",
-      recommendation: "Approve booking - venue meets all criteria and is under budget.",
-      approval: { actionType: "approve_booking", description: "Book venue at $3,200 (under $4,000 budget)" },
+      details: `${targetName} responded positively to inquiry about: ${goal.slice(0, 80)}`,
+      transcript: `Agent: Hi, I'm calling about ${goal.slice(0, 50)}.\n${targetName}: Yes, I can help with that. Let me share some details.\nAgent: Thank you, that's very helpful!`,
+      recommendation: "Positive response received. Review details and approve next steps.",
+      approval: { actionType: "approve_action", description: `Confirm arrangement with ${targetName}` },
     },
     {
-      outcome: "Available but over budget",
-      eventType: "call_ended",
-      targetStatus: "negotiating",
-      details: "Venue available but quoted at $4,800. Negotiation opportunity: they mentioned weekday discount and off-peak pricing.",
-      transcript: "Agent: Hi, I'm inquiring about booking for March 20th.\nVenue: We're available. Our rate for that room is $4,800.\nAgent: Our budget is closer to $4,000. Any flexibility?\nVenue: We do offer a 10% discount for weekday events. Would a Thursday work?\nAgent: Let me check with the organizer and get back to you.",
-      recommendation: "Negotiate further - venue is $800 over budget but has discount options.",
-      approval: { actionType: "negotiate", description: "Negotiate price from $4,800 toward $4,000 budget" },
-    },
-    {
-      outcome: "Voicemail",
+      outcome: "Voicemail left",
       eventType: "voicemail",
       targetStatus: "voicemail",
-      details: "Reached voicemail. Left message with callback number and event details.",
-      transcript: "Agent: Hi, this is [Agent] calling about booking your venue for an event on March 20th for 30 people. Our budget is around $4,000. Please call back at [number]. Thank you!",
-      recommendation: "Schedule follow-up call for tomorrow morning.",
-      approval: { actionType: "approve_followup", description: "Schedule follow-up call (voicemail left)" },
+      details: `Left voicemail for ${targetName} regarding: ${goal.slice(0, 80)}`,
+      transcript: `Agent: Hi, this is OpsDock calling about ${goal.slice(0, 50)}. Please call us back at your earliest convenience. Thank you!`,
+      recommendation: "Schedule follow-up call for tomorrow.",
+      approval: { actionType: "approve_followup", description: `Follow up with ${targetName} (voicemail left)` },
+    },
+    {
+      outcome: "Interested but needs discussion",
+      eventType: "call_ended",
+      targetStatus: "negotiating",
+      details: `${targetName} is interested but needs to discuss details regarding: ${goal.slice(0, 80)}`,
+      transcript: `Agent: Hi, I'm calling about ${goal.slice(0, 50)}.\n${targetName}: That sounds interesting, but I have some questions about the specifics.\nAgent: Of course! Let me get those details for you.\n${targetName}: Can you call back tomorrow with more information?`,
+      recommendation: "Follow up with more details. The contact is interested.",
+      approval: { actionType: "negotiate", description: `Continue discussion with ${targetName}` },
     },
     {
       outcome: "Not available",
       eventType: "call_ended",
       targetStatus: "failed",
-      details: "Venue is already booked for the requested date. No alternative dates offered within our window.",
-      transcript: "Agent: Hi, I'm calling about availability on March 20th.\nVenue: I'm sorry, we're fully booked that weekend.\nAgent: Any availability the week before or after?\nVenue: We're booked solid through the end of March unfortunately.\nAgent: Thank you for your time.",
-      recommendation: "Move to next target. This venue is fully booked.",
+      details: `${targetName} unable to help with: ${goal.slice(0, 80)}`,
+      transcript: `Agent: Hi, I'm calling about ${goal.slice(0, 50)}.\n${targetName}: Unfortunately, we can't accommodate that right now.\nAgent: Thank you for your time.`,
+      recommendation: "Move to next target.",
       approval: null,
     },
-  ],
-  internship: [
-    {
-      outcome: "Positions available",
-      eventType: "call_ended",
-      targetStatus: "success",
-      details: "HR confirmed 3 open intern positions. Application deadline is in 2 weeks. Will email details.",
-      transcript: "Agent: Hi, I'm calling about internship opportunities.\nHR: Yes, we have openings in engineering and design for this summer.\nAgent: That's great! What's the application process?\nHR: I'll email you the application link. Deadline is in two weeks.",
-      recommendation: "Approve follow-up - submit application before deadline.",
-      approval: { actionType: "approve_followup", description: "Submit internship application within 2 weeks" },
-    },
-    {
-      outcome: "No current openings",
-      eventType: "call_ended",
-      targetStatus: "failed",
-      details: "Company not hiring interns this cycle. Suggested checking back next quarter.",
-      transcript: "Agent: Hi, I'm inquiring about internship positions.\nHR: Unfortunately, we've filled all our intern positions for this cycle.\nAgent: When does the next cycle open?\nHR: We typically post new positions in Q3. Check our careers page.",
-      recommendation: "Skip for now. Add to follow-up list for Q3.",
-      approval: null,
-    },
-    {
-      outcome: "Transferred to recruiter",
-      eventType: "call_ended",
-      targetStatus: "called",
-      details: "Connected with recruiter who showed interest. Scheduled a 15-min screening call for next week.",
-      transcript: "Agent: Hi, calling about internship opportunities.\nRecruiter: I'd love to hear more about the candidate. Can we schedule a quick call?\nAgent: Absolutely! When works best?\nRecruiter: How about next Tuesday at 2pm?",
-      recommendation: "Approve follow-up - screening call scheduled.",
-      approval: { actionType: "approve_followup", description: "Confirm screening call for next Tuesday" },
-    },
-  ],
-  food: [
-    {
-      outcome: "Can accommodate order",
-      eventType: "call_ended",
-      targetStatus: "success",
-      details: "Restaurant can cater for 50 people at $12/person ($600 total). Mediterranean buffet with 3 entree options.",
-      transcript: "Agent: Hi, we'd like to order catering for 50 people.\nRestaurant: Sure! Our catering menu starts at $12/person.\nAgent: What does that include?\nRestaurant: Choice of 3 entrees, 2 sides, bread, and drinks. Delivery included for orders over $400.",
-      recommendation: "Order is slightly over budget at $600. Approve or negotiate.",
-      approval: { actionType: "approve_order", description: "Approve catering order at $600 ($100 over $500 budget)" },
-    },
-    {
-      outcome: "Limited menu available",
-      eventType: "call_ended",
-      targetStatus: "negotiating",
-      details: "Can do a simplified menu at $9/person ($450). Limited to 2 entree options but includes delivery.",
-      transcript: "Agent: We're looking for catering under $500 for 50 people.\nRestaurant: Our full menu is $12/person, but we have a simplified option at $9.\nAgent: What's included in the $9 option?\nRestaurant: Two entree choices, one side, and drinks.",
-      recommendation: "Budget-friendly option available. Approve simplified menu.",
-      approval: { actionType: "approve_order", description: "Approve simplified catering at $450 (within budget)" },
-    },
-    {
-      outcome: "Minimum order too high",
-      eventType: "call_ended",
-      targetStatus: "failed",
-      details: "Restaurant requires minimum $1,000 for catering orders. Not within our budget.",
-      transcript: "Agent: Hi, looking for catering for 50 people.\nRestaurant: Our catering minimum is $1,000.\nAgent: Is there a way to do a smaller order?\nRestaurant: I'm afraid not for catering. You could do individual orders for pickup.",
-      recommendation: "Skip - minimum order exceeds budget. Try next target.",
-      approval: null,
-    },
-  ],
-};
-
-export function simulateCall(workflowType: string, targetName: string) {
-  const outcomes = CALL_OUTCOMES[workflowType as keyof typeof CALL_OUTCOMES] || CALL_OUTCOMES.venue;
-  const idx = Math.floor(Math.random() * outcomes.length);
-  const result = outcomes[idx];
-
-  return {
-    ...result,
-    details: result.details.replace(/\[target\]/gi, targetName),
-    transcript: result.transcript.replace(/\[target\]/gi, targetName),
-  };
+  ];
+  return outcomes[Math.floor(Math.random() * outcomes.length)];
 }
+
+export { generateTargetsFallback as generateTargets, generateCallPlanFallback as generateCallPlan };

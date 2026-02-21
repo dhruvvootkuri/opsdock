@@ -59,7 +59,7 @@ export default function Dashboard() {
       setIsRunning(true);
       setIsCallActive(true);
       setLiveTranscript("");
-      const res = await apiRequest("POST", `/api/campaigns/${activeCampaignId}/run-next-call`);
+      const res = await apiRequest("POST", `/api/campaigns/${activeCampaignId}/run-next-call`, { force: true });
       return res.json();
     },
     onSuccess: (data) => {
