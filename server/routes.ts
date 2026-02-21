@@ -499,7 +499,7 @@ export async function registerRoutes(
     }
     console.log(`[TTS] Serving cached audio: ${audioId} (${buffer.length} bytes)`);
     res.set({
-      "Content-Type": "audio/mpeg",
+      "Content-Type": "audio/basic",
       "Content-Length": buffer.length.toString(),
       "Cache-Control": "public, max-age=300",
     });

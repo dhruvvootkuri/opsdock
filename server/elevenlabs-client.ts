@@ -18,7 +18,7 @@ export async function generateSpeech(
   }
 
   const response = await fetch(
-    `${ELEVENLABS_API_BASE}/text-to-speech/${voiceId}`,
+    `${ELEVENLABS_API_BASE}/text-to-speech/${voiceId}?output_format=ulaw_8000`,
     {
       method: "POST",
       headers: {
@@ -27,13 +27,12 @@ export async function generateSpeech(
       },
       body: JSON.stringify({
         text,
-        model_id: "eleven_flash_v2_5",
-        output_format: "mp3_22050_32",
+        model_id: "eleven_turbo_v2_5",
         voice_settings: {
-          stability: 0.5,
-          similarity_boost: 0.75,
-          style: 0.0,
-          use_speaker_boost: false,
+          stability: 0.7,
+          similarity_boost: 0.8,
+          style: 0.15,
+          use_speaker_boost: true,
         },
       }),
     }
@@ -46,6 +45,10 @@ export async function generateSpeech(
 
   const arrayBuffer = await response.arrayBuffer();
   return Buffer.from(arrayBuffer);
+}
+
+export function getAudioContentType(): string {
+  return "audio/basic";
 }
 
 export async function listVoices(): Promise<Array<{ voice_id: string; name: string; category: string }>> {
