@@ -306,7 +306,6 @@ export async function registerRoutes(
             { role: "system", content: "You are OpsDock, a call operations assistant. Summarize call results briefly and suggest next steps. Keep it under 2 sentences." },
             { role: "user", content: `Call to ${nextTarget.name}: ${result.outcome}. ${result.details}. What should we do next?` }
           ],
-          max_completion_tokens: 150,
         });
         followUpMessage = aiResponse.choices[0]?.message?.content || result.recommendation || "";
       } catch {
@@ -912,7 +911,6 @@ async function generateScriptWithAI(goal: string, constraints: string, workflowT
         { role: "system", content: `You are a call script writer. Write a concise, ${tone} phone call script for the given goal. Include: natural greeting, main purpose, how to handle common responses, and a polite closing. Keep it under 200 words. Write it as natural dialogue guidance, not robotic instructions.` },
         { role: "user", content: `Goal: ${goal}\nConstraints: ${constraints || "None"}\nWorkflow type: ${workflowType}` }
       ],
-      max_completion_tokens: 500,
     });
     const content = response.choices[0]?.message?.content;
     if (content && content.length > 10) return content;

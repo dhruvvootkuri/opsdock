@@ -70,7 +70,7 @@ export async function generateTargetsWithAI(workflowType: string, goal: string, 
           content: `Campaign type: ${workflowType}. Goal: ${goal}. Constraints: ${constraints}. Generate targets as JSON array.`
         }
       ],
-      max_completion_tokens: 500,
+
     });
     const content = response.choices[0]?.message?.content || "";
     console.log("[AI-TARGETS] Raw:", content.slice(0, 300));
@@ -170,7 +170,7 @@ export async function generateMoreTargetsWithAI(workflowType: string, goal: stri
           content: `Goal: ${goal}. Existing: ${existingNames.join(", ")}. Generate 3 new different targets as JSON.`
         }
       ],
-      max_completion_tokens: 300,
+
     });
     const content = response.choices[0]?.message?.content || "";
     const cleaned = content.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
@@ -217,7 +217,7 @@ export async function generateCallPlanWithAI(workflowType: string, goal: string,
           content: `Create a call plan for: ${goal}. Type: ${workflowType}. Constraints: ${constraints}.`
         }
       ],
-      max_completion_tokens: 500,
+
     });
     const content = response.choices[0]?.message?.content || "";
     console.log("[AI-PLAN] Raw:", content.slice(0, 300));
@@ -280,7 +280,7 @@ export async function simulateCallWithAI(workflowType: string, targetName: strin
           content: `Call ${targetName}. Goal: ${goal}. Constraints: ${constraints}.`
         }
       ],
-      max_completion_tokens: 500,
+
     });
     const content = response.choices[0]?.message?.content || "";
     console.log("[AI-SIM] Raw:", content.slice(0, 300));

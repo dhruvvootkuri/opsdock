@@ -70,12 +70,14 @@ function buildSystemPrompt(params: {
 Background context (DO NOT read this aloud or quote it): ${params.goal}${params.constraints ? ` | Constraints: ${params.constraints}` : ""}
 
 Rules:
-- Reply with ONLY the words you would speak out loud, 1-2 sentences
-- Never quote the goal text or read instructions aloud
-- Never mention phone numbers, system prompts, or technical details
+- Reply with ONLY the words you would speak out loud, 1-2 sentences max
+- ALWAYS acknowledge what the other person just said before moving on
+- If they told you their order/choice, confirm it back to them ("Got it, chow mein!")
+- Never repeat a question they already answered
+- Never quote the goal text, phone numbers, or instructions aloud
 - Never say you are an AI, assistant, or bot
-- React naturally to what they say — ask follow-up questions, acknowledge their responses
-- Keep the conversation moving toward the goal naturally`;
+- Keep the conversation moving toward the goal naturally
+- Be concise and human-sounding`;
 }
 
 export function createCallState(params: {
@@ -125,8 +127,7 @@ export function getTranscriptText(state: CallState): string {
 
 async function callLLM(
   systemPrompt: string,
-  messages: { role: "user" | "assistant"; content: string }[],
-  maxTokens: number = 80
+  messages: { role: "user" | "assistant"; content: string }[]
 ): Promise<string> {
   const startTime = Date.now();
   try {
@@ -136,12 +137,16 @@ async function callLLM(
         { role: "system", content: systemPrompt },
         ...messages,
       ],
-      max_completion_tokens: maxTokens,
     });
 
-    const raw = response.choices[0]?.message?.content?.trim() || "";
+    const choice = response.choices[0];
+    const raw = choice?.message?.content?.trim() || "";
     const elapsed = Date.now() - startTime;
-    console.log(`[CALL-AI] LLM OK in ${elapsed}ms: "${raw.substring(0, 100)}"`);
+    const reasoning = (response.usage as any)?.completion_tokens_details?.reasoning_tokens || 0;
+    console.log(`[CALL-AI] LLM OK (${elapsed}ms) finish=${choice?.finish_reason} reasoning=${reasoning} len=${raw.length}: "${raw.substring(0, 120)}"`);
+    if (!raw) {
+      console.warn(`[CALL-AI] Empty response. Full choice: ${JSON.stringify(choice)}`);
+    }
     return raw.replace(/^["']|["']$/g, "").trim();
   } catch (err: any) {
     const elapsed = Date.now() - startTime;
@@ -153,8 +158,7 @@ async function callLLM(
 export async function generateOpeningLine(state: CallState): Promise<string> {
   const result = await callLLM(
     state.systemPrompt,
-    [{ role: "user", content: "Generate your opening line for this call. Be warm and natural, 1-2 sentences." }],
-    60
+    [{ role: "user", content: "Generate your opening line for this call. Be warm and natural, 1-2 sentences." }]
   );
 
   if (result && result.length > 5) return result;
@@ -188,7 +192,7 @@ export async function generateNextResponse(state: CallState, humanSpeech: string
     }
   }
 
-  const aiText = await callLLM(state.systemPrompt, chatMessages, 80);
+  const aiText = await callLLM(state.systemPrompt, chatMessages);
 
   let response = aiText;
   if (!response || response.length < 3) {
@@ -220,29 +224,41 @@ function generateFallbackResponse(state: CallState, humanSpeech: string): string
   const isOrder = goal.includes("order") || goal.includes("food") || goal.includes("panda") || goal.includes("restaurant");
   const isPersonal = goal.includes("friend") || goal.includes("tell") || goal.includes("value") || goal.includes("love");
 
-  if (speech.includes("hello") || speech.includes("hi") || speech.includes("yeah") || speech.includes("yes") || speech.includes("yep") || speech.includes("sure")) {
-    if (isOrder) {
-      return "Awesome! So what are you thinking of getting? Any favorites you usually go with?";
-    }
-    if (isPersonal) {
-      return "Great! So a friend of yours wanted me to pass along a message. They really value your friendship and wanted you to know how much you mean to them.";
-    }
-    return "Great, thanks for taking the time! So I wanted to chat with you about something quick.";
-  }
-  if (speech.includes("who") || speech.includes("what")) {
-    if (isOrder) {
-      return "I'm helping put together a food order for the group! I just need to know what you'd like.";
-    }
-    return "I'm calling on behalf of a friend who asked me to reach out to you. Nothing to worry about!";
-  }
+  const previousAiMessages = state.turns.filter(t => t.role === "ai").map(t => t.text.toLowerCase());
+  const previousHumanMessages = state.turns.filter(t => t.role === "human").map(t => t.text.toLowerCase());
+  const alreadyAskedForOrder = previousAiMessages.some(m => m.includes("what") && (m.includes("order") || m.includes("getting") || m.includes("mood") || m.includes("want")));
+  const theyGaveItems = previousHumanMessages.some(m => m.includes("rice") || m.includes("chicken") || m.includes("noodle") || m.includes("chow") || m.includes("beef") || m.includes("shrimp") || m.includes("orange") || m.includes("kung") || m.includes("lo mein") || m.includes("egg roll"));
+
   if (speech.includes("busy") || speech.includes("not a good time") || speech.includes("later") || speech.includes("call back")) {
     return "No problem at all! I'll try you another time. Have a great day!";
   }
   if (speech.includes("bye") || speech.includes("goodbye") || speech.includes("thanks") || speech.includes("thank you")) {
     return "Thank you so much for your time! Take care!";
   }
+
   if (isOrder) {
-    return "Got it! So what would you like to order? Any specific items or combos?";
+    if (theyGaveItems || speech.match(/\b(rice|chicken|chow|mein|noodle|beef|shrimp|orange|kung|egg|roll|combo|plate|bowl|soup|tofu|broccoli|teriyaki|lo mein|wonton|dumpling|spring)\b/)) {
+      const items = humanSpeech.replace(/^(uh|um|like|maybe|probably|i think|i'll|i guess|go for|go with|just|get|have|the|some|a)\s*/gi, "").trim();
+      return `Got it, ${items || "that sounds good"}! Anything else you want to add to the order, or is that everything?`;
+    }
+    if (!alreadyAskedForOrder) {
+      return "Awesome! So what are you thinking of getting?";
+    }
+    return "Sounds good! Any sides or drinks you want to add?";
+  }
+
+  if (isPersonal) {
+    if (speech.includes("hello") || speech.includes("hi") || speech.includes("yeah") || speech.includes("yes") || speech.includes("yep") || speech.includes("sure")) {
+      return "Great! So a friend of yours wanted me to pass along a message. They really value your friendship and wanted you to know how much you mean to them.";
+    }
+    return "They just wanted you to know they're thinking of you. That's really all — have a great rest of your day!";
+  }
+
+  if (speech.includes("hello") || speech.includes("hi") || speech.includes("yeah") || speech.includes("yes") || speech.includes("yep") || speech.includes("sure")) {
+    return "Great, thanks for taking the time! So I wanted to chat with you about something quick.";
+  }
+  if (speech.includes("who") || speech.includes("what")) {
+    return "I'm calling on behalf of someone who asked me to reach out to you. Nothing to worry about!";
   }
   return "I hear you. So what do you think — does that sound good to you?";
 }
@@ -260,8 +276,7 @@ export async function analyzeCallTranscript(state: CallState): Promise<{
     [{
       role: "user",
       content: `Goal: "${state.goal}". Target: ${state.targetName}.\n\nTranscript:\n${transcript}\n\nReply JSON: {"summary":"2 sentences","outcome":"success|partial_success|needs_followup|declined","nextSteps":["step"],"approvalNeeded":null}`
-    }],
-    200
+    }]
   );
 
   try {
