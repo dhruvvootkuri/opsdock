@@ -465,7 +465,7 @@ export async function registerRoutes(
       const opening = await generateOpeningLine(state);
       state.turns.push({ role: "ai", text: opening, timestamp: Date.now() });
 
-      const audioUrl = await generateTtsAudio(opening, cId);
+      const audioUrl = await generateTtsAudio(opening, campaignId);
       const baseUrl = getBaseUrl();
       const gatherAction = `${baseUrl}/api/twilio/gather?callSid=${encodeURIComponent(callSid)}`;
 
