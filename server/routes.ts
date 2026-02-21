@@ -9,6 +9,11 @@ import { isTwilioConfigured, makeCall, getTwilioFromPhoneNumber } from "./twilio
 import { isElevenLabsConfigured, generateSpeech, listVoices, getApiUsage } from "./elevenlabs-client";
 import { writeFileSync, mkdirSync, existsSync } from "fs";
 import path from "path";
+import {
+  createCallState, getCallState, endCallState, removeCallState,
+  generateOpeningLine, generateNextResponse, analyzeCallTranscript,
+  getTranscriptText,
+} from "./call-state";
 
 function getBaseUrl(): string {
   if (process.env.REPLIT_DEV_DOMAIN) {
@@ -24,6 +29,34 @@ const openai = new OpenAI({
   apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
   baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL,
 });
+
+const audioDir = path.join(process.cwd(), "tmp", "audio");
+if (!existsSync(audioDir)) {
+  mkdirSync(audioDir, { recursive: true });
+}
+
+async function generateTtsAudio(text: string, campaignId: number): Promise<string | null> {
+  const elConfigured = await isElevenLabsConfigured();
+  if (!elConfigured) return null;
+
+  try {
+    const audioBuffer = await generateSpeech(text);
+    const filename = `call_${campaignId}_${Date.now()}.mp3`;
+    const filepath = path.join(audioDir, filename);
+    writeFileSync(filepath, audioBuffer);
+    return `${getBaseUrl()}/tmp/audio/${filename}`;
+  } catch (err) {
+    console.error("ElevenLabs TTS failed:", err);
+    return null;
+  }
+}
+
+function buildSayTwiml(text: string, audioUrl: string | null): string {
+  if (audioUrl) {
+    return `<Play>${audioUrl}</Play>`;
+  }
+  return `<Say voice="Polly.Joanna">${escapeXml(text)}</Say>`;
+}
 
 export async function registerRoutes(
   httpServer: Server,
@@ -62,12 +95,8 @@ export async function registerRoutes(
         console.log("[CAMPAIGN] Call plan generation error:", planErr?.message);
         plan = [];
       }
-      console.log("[CAMPAIGN] Generated call plan with", plan.length, "steps");
       for (const step of plan) {
-        await storage.createCallPlanStep({
-          campaignId: campaign.id,
-          ...step,
-        });
+        await storage.createCallPlanStep({ campaignId: campaign.id, ...step });
       }
 
       let targets;
@@ -77,29 +106,15 @@ export async function registerRoutes(
         console.log("[CAMPAIGN] Target generation error:", targetErr?.message);
         targets = [];
       }
-      console.log("[CAMPAIGN] Generated", targets.length, "targets");
       for (const target of targets) {
-        await storage.createTarget({
-          campaignId: campaign.id,
-          ...target,
-        });
+        await storage.createTarget({ campaignId: campaign.id, ...target });
       }
 
       try {
         const scriptContent = await generateScriptWithAI(campaign.goal, campaign.constraints, campaign.workflowType);
-        await storage.createScript({
-          campaignId: campaign.id,
-          tone: "professional",
-          version: "A",
-          content: scriptContent,
-        });
+        await storage.createScript({ campaignId: campaign.id, tone: "professional", version: "A", content: scriptContent });
       } catch {
-        await storage.createScript({
-          campaignId: campaign.id,
-          tone: "professional",
-          version: "A",
-          content: generateScript(campaign.workflowType, campaign.goal),
-        });
+        await storage.createScript({ campaignId: campaign.id, tone: "professional", version: "A", content: generateScript(campaign.workflowType, campaign.goal) });
       }
 
       const full = await storage.getCampaignWithRelations(campaign.id);
@@ -140,7 +155,7 @@ export async function registerRoutes(
       const outsideHours = hour < campaign.callHoursStart || hour >= campaign.callHoursEnd;
       const forceCall = req.body?.force === true;
       if (outsideHours && !forceCall) {
-        return res.status(400).json({ 
+        return res.status(400).json({
           message: "Outside of call hours",
           callHoursStart: campaign.callHoursStart,
           callHoursEnd: campaign.callHoursEnd,
@@ -167,41 +182,32 @@ export async function registerRoutes(
 
       const twilioReady = await isTwilioConfigured();
       let callMode = "simulated";
-      let callSid: string | null = null;
 
       if (twilioReady && nextTarget.phone) {
         try {
-          const script = campaign.scripts?.[0]?.content || generateScript(campaign.workflowType, campaign.goal);
           const baseUrl = getBaseUrl();
-          const twimlUrl = `${baseUrl}/api/twilio/twiml`;
-
-          await fetch(twimlUrl, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ script, campaignId: id }),
-          });
+          const twimlUrl = `${baseUrl}/api/twilio/voice?campaignId=${id}&targetId=${nextTarget.id}`;
 
           const result = await makeCall(
             nextTarget.phone,
             twimlUrl,
             `${baseUrl}/api/twilio/status`
           );
-          callSid = result.callSid;
           callMode = "real";
 
-          await storage.updateTargetStatus(nextTarget.id, "called");
+          await storage.updateTargetStatus(nextTarget.id, "calling");
 
           const event = await storage.createTimelineEvent({
             campaignId: id,
             targetId: nextTarget.id,
             type: "call_started",
             outcome: "initiated",
-            details: `Real call initiated to ${nextTarget.name} (${nextTarget.phone}). Call SID: ${callSid}`,
-            recommendation: "Call is in progress. Results will update when the call completes.",
+            details: `Real interactive call initiated to ${nextTarget.name} (${nextTarget.phone}). Call SID: ${result.callSid}. AI will converse with the recipient.`,
+            recommendation: "Call is in progress. Live transcript will update as the conversation progresses.",
           });
 
           const full = await storage.getCampaignWithRelations(id);
-          res.json({ ...full, callMode, callSid, followUpMessage: `Real call placed to ${nextTarget.name}. Twilio is handling the call now.` });
+          res.json({ ...full, callMode, callSid: result.callSid, followUpMessage: `Interactive call placed to ${nextTarget.name}. AI is handling the conversation.` });
           return;
         } catch (err: any) {
           console.error("Real call failed, falling back to simulation:", err.message);
@@ -239,14 +245,8 @@ export async function registerRoutes(
         const aiResponse = await openai.chat.completions.create({
           model: "gpt-5-nano",
           messages: [
-            {
-              role: "system",
-              content: "You are OpsDock, a call operations assistant. Summarize call results briefly and suggest next steps. Keep it under 2 sentences."
-            },
-            {
-              role: "user",
-              content: `Call to ${nextTarget.name}: ${result.outcome}. ${result.details}. What should we do next?`
-            }
+            { role: "system", content: "You are OpsDock, a call operations assistant. Summarize call results briefly and suggest next steps. Keep it under 2 sentences." },
+            { role: "user", content: `Call to ${nextTarget.name}: ${result.outcome}. ${result.details}. What should we do next?` }
           ],
           max_completion_tokens: 150,
         });
@@ -272,10 +272,7 @@ export async function registerRoutes(
       const existingNames = existing?.targets.map(t => t.name) || [];
       const newTargets = await generateMoreTargetsWithAI(campaign.workflowType, campaign.goal, campaign.constraints, existingNames);
       for (const target of newTargets) {
-        await storage.createTarget({
-          campaignId: id,
-          ...target,
-        });
+        await storage.createTarget({ campaignId: id, ...target });
       }
 
       res.json({ added: newTargets.length });
@@ -349,13 +346,7 @@ export async function registerRoutes(
         content = generateScript(campaign.workflowType, campaign.goal);
       }
 
-      const script = await storage.createScript({
-        campaignId,
-        tone,
-        version,
-        content,
-      });
-
+      const script = await storage.createScript({ campaignId, tone, version, content });
       res.status(201).json(script);
     } catch (error) {
       res.status(500).json({ message: "Failed to generate script" });
@@ -390,16 +381,12 @@ export async function registerRoutes(
 
       let elevenLabsUsage = null;
       if (elevenLabsOk) {
-        try {
-          elevenLabsUsage = await getApiUsage();
-        } catch {}
+        try { elevenLabsUsage = await getApiUsage(); } catch {}
       }
 
       let twilioPhone = null;
       if (twilioOk) {
-        try {
-          twilioPhone = await getTwilioFromPhoneNumber();
-        } catch {}
+        try { twilioPhone = await getTwilioFromPhoneNumber(); } catch {}
       }
 
       res.json({
@@ -427,40 +414,170 @@ export async function registerRoutes(
       if (!text) return res.status(400).json({ message: "Text is required" });
 
       const audioBuffer = await generateSpeech(text, voiceId);
-
-      res.set({
-        "Content-Type": "audio/mpeg",
-        "Content-Length": audioBuffer.length.toString(),
-      });
+      res.set({ "Content-Type": "audio/mpeg", "Content-Length": audioBuffer.length.toString() });
       res.send(audioBuffer);
     } catch (error: any) {
       res.status(500).json({ message: error.message || "Failed to generate speech" });
     }
   });
 
-  const audioDir = path.join(process.cwd(), "tmp", "audio");
-  if (!existsSync(audioDir)) {
-    mkdirSync(audioDir, { recursive: true });
-  }
+  app.use("/tmp/audio", (await import("express")).static(audioDir));
 
+  // ==========================================
+  // TWILIO INTERACTIVE CALL ENDPOINTS
+  // ==========================================
+
+  app.post("/api/twilio/voice", async (req, res) => {
+    try {
+      const campaignId = parseInt(req.query.campaignId as string || req.body.campaignId || "0");
+      const targetId = parseInt(req.query.targetId as string || req.body.targetId || "0");
+      const callSid = req.body.CallSid || `pending_${Date.now()}`;
+
+      if (isNaN(campaignId) || campaignId <= 0 || isNaN(targetId) || targetId <= 0) {
+        res.set("Content-Type", "text/xml");
+        res.send(`<?xml version="1.0" encoding="UTF-8"?><Response><Say voice="Polly.Joanna">Sorry, invalid call parameters. Goodbye.</Say><Hangup/></Response>`);
+        return;
+      }
+
+      const campaign = await storage.getCampaignWithRelations(campaignId);
+      if (!campaign) {
+        res.set("Content-Type", "text/xml");
+        res.send(`<?xml version="1.0" encoding="UTF-8"?><Response><Say voice="Polly.Joanna">Sorry, campaign not found. Goodbye.</Say><Hangup/></Response>`);
+        return;
+      }
+
+      const target = campaign.targets.find(t => t.id === targetId);
+      const script = campaign.scripts?.[0]?.content || generateScript(campaign.workflowType, campaign.goal);
+      const planSteps = campaign.callPlan?.map(s => s.action) || [];
+
+      const state = createCallState({
+        callSid,
+        campaignId,
+        targetId,
+        targetName: target?.name || "Contact",
+        goal: campaign.goal,
+        constraints: campaign.constraints || "",
+        workflowType: campaign.workflowType,
+        script,
+        callPlanSteps: planSteps,
+      });
+
+      const opening = await generateOpeningLine(state);
+      state.turns.push({ role: "ai", text: opening, timestamp: Date.now() });
+
+      const audioUrl = await generateTtsAudio(opening, cId);
+      const baseUrl = getBaseUrl();
+      const gatherAction = `${baseUrl}/api/twilio/gather?callSid=${encodeURIComponent(callSid)}`;
+
+      const twiml = `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Gather input="speech" speechTimeout="auto" action="${gatherAction}" method="POST">
+    ${buildSayTwiml(opening, audioUrl)}
+  </Gather>
+  <Say voice="Polly.Joanna">I didn't hear anything. Thank you for your time. Goodbye!</Say>
+  <Hangup/>
+</Response>`;
+
+      await updateLiveTranscript(state);
+
+      res.set("Content-Type", "text/xml");
+      res.send(twiml);
+    } catch (error: any) {
+      console.error("[TWILIO-VOICE] Error:", error?.message);
+      res.set("Content-Type", "text/xml");
+      res.send(`<?xml version="1.0" encoding="UTF-8"?><Response><Say voice="Polly.Joanna">Sorry, there was a technical issue. Goodbye.</Say><Hangup/></Response>`);
+    }
+  });
+
+  app.post("/api/twilio/gather", async (req, res) => {
+    try {
+      const callSid = (req.query.callSid as string) || req.body.CallSid || "";
+      const speechResult = req.body.SpeechResult || "";
+
+      console.log(`[TWILIO-GATHER] CallSid=${callSid}, Speech="${speechResult}"`);
+
+      let state = getCallState(callSid);
+      if (!state && req.body.CallSid) {
+        state = getCallState(req.body.CallSid);
+      }
+
+      if (!state) {
+        console.error("[TWILIO-GATHER] No call state found for", callSid);
+        res.set("Content-Type", "text/xml");
+        res.send(`<?xml version="1.0" encoding="UTF-8"?><Response><Say voice="Polly.Joanna">Thank you for your time. Goodbye!</Say><Hangup/></Response>`);
+        return;
+      }
+
+      if (!speechResult || speechResult.trim() === "") {
+        const baseUrl = getBaseUrl();
+        const gatherAction = `${baseUrl}/api/twilio/gather?callSid=${encodeURIComponent(callSid)}`;
+        res.set("Content-Type", "text/xml");
+        res.send(`<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Gather input="speech" speechTimeout="auto" action="${gatherAction}" method="POST">
+    <Say voice="Polly.Joanna">I'm sorry, I didn't catch that. Could you please repeat?</Say>
+  </Gather>
+  <Say voice="Polly.Joanna">Thank you for your time. Goodbye!</Say>
+  <Hangup/>
+</Response>`);
+        return;
+      }
+
+      const { response, isDone, actionNeeded } = await generateNextResponse(state, speechResult);
+
+      const audioUrl = await generateTtsAudio(response, state.campaignId);
+
+      await updateLiveTranscript(state);
+
+      if (isDone) {
+        const finalText = response;
+        const twiml = `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  ${buildSayTwiml(finalText, audioUrl)}
+  <Pause length="1"/>
+  <Hangup/>
+</Response>`;
+        res.set("Content-Type", "text/xml");
+        res.send(twiml);
+
+        if (actionNeeded) {
+          await storage.createApproval({
+            campaignId: state.campaignId,
+            targetId: state.targetId,
+            actionType: "call_action",
+            description: actionNeeded,
+            status: "pending",
+          });
+        }
+        return;
+      }
+
+      const baseUrl = getBaseUrl();
+      const gatherAction = `${baseUrl}/api/twilio/gather?callSid=${encodeURIComponent(callSid)}`;
+
+      const twiml = `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Gather input="speech" speechTimeout="auto" action="${gatherAction}" method="POST">
+    ${buildSayTwiml(response, audioUrl)}
+  </Gather>
+  <Say voice="Polly.Joanna">I didn't hear a response. Thank you for your time. Goodbye!</Say>
+  <Hangup/>
+</Response>`;
+
+      res.set("Content-Type", "text/xml");
+      res.send(twiml);
+    } catch (error: any) {
+      console.error("[TWILIO-GATHER] Error:", error?.message);
+      res.set("Content-Type", "text/xml");
+      res.send(`<?xml version="1.0" encoding="UTF-8"?><Response><Say voice="Polly.Joanna">I apologize, there was an issue. Thank you for your time. Goodbye!</Say><Hangup/></Response>`);
+    }
+  });
+
+  // Legacy TwiML endpoint (kept for backwards compatibility)
   app.post("/api/twilio/twiml", async (req, res) => {
     try {
-      const { script, campaignId } = req.body;
-
-      let audioUrl: string | null = null;
-      const elConfigured = await isElevenLabsConfigured();
-
-      if (elConfigured && script) {
-        try {
-          const audioBuffer = await generateSpeech(script);
-          const filename = `call_${campaignId}_${Date.now()}.mp3`;
-          const filepath = path.join(audioDir, filename);
-          writeFileSync(filepath, audioBuffer);
-          audioUrl = `${getBaseUrl()}/tmp/audio/${filename}`;
-        } catch (err) {
-          console.error("ElevenLabs TTS failed, falling back to Twilio TTS:", err);
-        }
-      }
+      const { script } = req.body;
+      const audioUrl = await generateTtsAudio(script || "Hello, this is an automated call from OpsDock.", 0);
 
       const twiml = audioUrl
         ? `<?xml version="1.0" encoding="UTF-8"?><Response><Play>${audioUrl}</Play><Pause length="30"/></Response>`
@@ -473,44 +590,111 @@ export async function registerRoutes(
     }
   });
 
-  app.use("/tmp/audio", (await import("express")).static(audioDir));
-
   app.post("/api/twilio/status", async (req, res) => {
     const { CallSid, CallStatus, CallDuration } = req.body;
-    console.log(`Twilio status update: ${CallSid} -> ${CallStatus} (${CallDuration}s)`);
+    console.log(`[TWILIO-STATUS] ${CallSid} -> ${CallStatus} (${CallDuration}s)`);
 
     if (CallSid && (CallStatus === "completed" || CallStatus === "busy" || CallStatus === "no-answer" || CallStatus === "failed" || CallStatus === "canceled")) {
       try {
+        const callState = getCallState(CallSid);
         const startEvent = await storage.findTimelineEventByCallSid(CallSid);
-        if (startEvent && startEvent.campaignId) {
+
+        if (callState && callState.turns.length > 0) {
+          const transcript = getTranscriptText(callState);
+          const analysis = await analyzeCallTranscript(callState);
+
+          const campaignId = callState.campaignId;
+          const targetId = callState.targetId;
+
+          const statusMap: Record<string, string> = {
+            completed: "success",
+            busy: "failed",
+            "no-answer": "voicemail",
+            failed: "failed",
+            canceled: "failed",
+          };
+
+          const targetStatus = analysis.outcome === "success" ? "success"
+            : analysis.outcome === "declined" ? "failed"
+            : analysis.outcome === "needs_followup" ? "negotiating"
+            : statusMap[CallStatus] || "called";
+
+          await storage.createTimelineEvent({
+            campaignId,
+            targetId,
+            type: "call_ended",
+            outcome: analysis.outcome,
+            details: analysis.summary + (analysis.nextSteps.length > 0 ? `\n\nNext steps:\n${analysis.nextSteps.map((s, i) => `${i + 1}. ${s}`).join("\n")}` : ""),
+            transcript,
+            recommendation: analysis.nextSteps[0] || "Review the transcript and decide on next steps.",
+          });
+
+          await storage.updateTargetStatus(targetId, targetStatus);
+
+          if (analysis.approvalNeeded) {
+            await storage.createApproval({
+              campaignId,
+              targetId,
+              actionType: analysis.approvalNeeded.actionType,
+              description: analysis.approvalNeeded.description,
+              status: "pending",
+            });
+          }
+
+          console.log(`[TWILIO-STATUS] Call ${CallSid} analyzed: ${analysis.outcome}, ${callState.turns.length} turns`);
+          removeCallState(CallSid);
+        } else if (callState) {
+          const campaignId = callState.campaignId;
+          const targetId = callState.targetId;
+          const duration = CallDuration ? `${CallDuration}s` : "0s";
+          const statusDescriptions: Record<string, { outcome: string; details: string; targetStatus: string }> = {
+            busy: { outcome: "Line busy", details: `Could not connect to ${callState.targetName} - line was busy.`, targetStatus: "failed" },
+            "no-answer": { outcome: "No answer", details: `${callState.targetName} did not answer the call.`, targetStatus: "voicemail" },
+            failed: { outcome: "Call failed", details: `Call to ${callState.targetName} failed to connect.`, targetStatus: "failed" },
+            canceled: { outcome: "Call canceled", details: `Call to ${callState.targetName} was canceled.`, targetStatus: "failed" },
+            completed: { outcome: `Call completed (${duration})`, details: `Call with ${callState.targetName} completed after ${duration} but no conversation was captured.`, targetStatus: "called" },
+          };
+          const desc = statusDescriptions[CallStatus] || { outcome: `Call ${CallStatus}`, details: `Call ended: ${CallStatus}`, targetStatus: "called" };
+
+          await storage.createTimelineEvent({
+            campaignId,
+            targetId,
+            type: "call_ended",
+            outcome: desc.outcome,
+            details: desc.details,
+            transcript: null,
+            recommendation: CallStatus === "busy" || CallStatus === "no-answer" ? "Try calling again later." : "Review and decide on next steps.",
+          });
+
+          await storage.updateTargetStatus(targetId, desc.targetStatus);
+          removeCallState(CallSid);
+          console.log(`[TWILIO-STATUS] Call ${CallSid} ended (no conversation): ${desc.outcome}`);
+        } else if (startEvent && startEvent.campaignId) {
           const duration = CallDuration ? `${CallDuration}s` : "unknown duration";
-          let outcome: string;
-          let details: string;
-          let recommendation: string;
-          let targetStatus: string;
+          let outcome: string, details: string, recommendation: string, targetStatus: string;
 
           switch (CallStatus) {
             case "completed":
               outcome = `Call completed (${duration})`;
-              details = `Call finished successfully after ${duration}. The recipient answered and heard the message.`;
-              recommendation = "Call was delivered. Review and decide on next steps.";
+              details = `Call finished after ${duration}. The recipient answered.`;
+              recommendation = "Review and decide on next steps.";
               targetStatus = "called";
               break;
             case "busy":
               outcome = "Line busy";
-              details = "The recipient's line was busy. Call could not connect.";
+              details = "The recipient's line was busy.";
               recommendation = "Try calling again later.";
               targetStatus = "failed";
               break;
             case "no-answer":
               outcome = "No answer";
               details = "The call rang but was not answered.";
-              recommendation = "Consider trying again at a different time or moving to the next target.";
+              recommendation = "Try again at a different time.";
               targetStatus = "voicemail";
               break;
             case "failed":
               outcome = "Call failed";
-              details = "The call could not be completed due to a technical issue.";
+              details = "The call could not be completed.";
               recommendation = "Check the phone number and try again.";
               targetStatus = "failed";
               break;
@@ -525,37 +709,55 @@ export async function registerRoutes(
             campaignId: startEvent.campaignId,
             targetId: startEvent.targetId,
             type: "call_ended",
-            outcome,
-            details,
-            recommendation,
+            outcome, details, recommendation,
           });
 
           if (startEvent.targetId) {
             await storage.updateTargetStatus(startEvent.targetId, targetStatus);
           }
-
-          if (CallStatus === "completed" && startEvent.targetId) {
-            await storage.createApproval({
-              campaignId: startEvent.campaignId,
-              targetId: startEvent.targetId,
-              timelineEventId: startEvent.id,
-              actionType: "review_call",
-              description: `Review completed call (${duration}). Decide on follow-up actions.`,
-              status: "pending",
-            });
-          }
-
-          console.log(`[TWILIO] Updated timeline for call ${CallSid}: ${outcome}`);
         }
       } catch (err: any) {
-        console.error(`[TWILIO] Failed to update timeline for ${CallSid}:`, err?.message);
+        console.error(`[TWILIO-STATUS] Error processing ${CallSid}:`, err?.message);
       }
     }
 
     res.sendStatus(200);
   });
 
+  // ==========================================
+  // LIVE TRANSCRIPT ENDPOINT
+  // ==========================================
+
+  app.get("/api/calls/:callSid/transcript", (req, res) => {
+    const state = getCallState(req.params.callSid);
+    if (!state) {
+      return res.status(404).json({ message: "Call not found or already ended" });
+    }
+    res.json({
+      callSid: state.callSid,
+      turns: state.turns,
+      isComplete: state.isComplete,
+      currentStep: state.currentStep,
+      transcript: getTranscriptText(state),
+    });
+  });
+
   return httpServer;
+}
+
+async function updateLiveTranscript(state: any) {
+  try {
+    const transcript = getTranscriptText(state);
+    const startEvent = await storage.findTimelineEventByCallSid(state.callSid);
+    if (startEvent) {
+      await storage.updateTimelineEvent(startEvent.id, {
+        transcript,
+        details: `Real interactive call in progress with ${state.targetName}. Call SID: ${state.callSid}. ${state.turns.length} exchanges so far.`,
+      });
+    }
+  } catch (err: any) {
+    console.error("[LIVE-TRANSCRIPT] Failed to update:", err?.message);
+  }
 }
 
 function escapeXml(text: string): string {
@@ -571,14 +773,8 @@ async function generateScriptWithAI(goal: string, constraints: string, workflowT
   const response = await openai.chat.completions.create({
     model: "gpt-5-nano",
     messages: [
-      {
-        role: "system",
-        content: `You are a call script writer for OpsDock. Write a concise, ${tone} phone call script for the given goal. Include greeting, main ask, handling objections, and closing. Keep it under 200 words.`
-      },
-      {
-        role: "user",
-        content: `Goal: ${goal}\nConstraints: ${constraints}\nWorkflow type: ${workflowType}`
-      }
+      { role: "system", content: `You are a call script writer for OpsDock. Write a concise, ${tone} phone call script for the given goal. Include greeting, main ask, handling objections, and closing. Keep it under 200 words.` },
+      { role: "user", content: `Goal: ${goal}\nConstraints: ${constraints}\nWorkflow type: ${workflowType}` }
     ],
     max_completion_tokens: 500,
   });

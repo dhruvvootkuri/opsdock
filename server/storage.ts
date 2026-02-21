@@ -28,6 +28,7 @@ export interface IStorage {
 
   getTimeline(campaignId: number): Promise<TimelineEvent[]>;
   createTimelineEvent(data: InsertTimelineEvent): Promise<TimelineEvent>;
+  updateTimelineEvent(id: number, data: Partial<InsertTimelineEvent>): Promise<TimelineEvent | undefined>;
 
   getApprovals(campaignId: number): Promise<Approval[]>;
   getPendingApprovals(campaignId: number): Promise<Approval[]>;
@@ -105,6 +106,11 @@ export class DatabaseStorage implements IStorage {
 
   async createTimelineEvent(data: InsertTimelineEvent): Promise<TimelineEvent> {
     const [e] = await db.insert(timelineEvents).values(data).returning();
+    return e;
+  }
+
+  async updateTimelineEvent(id: number, data: Partial<InsertTimelineEvent>): Promise<TimelineEvent | undefined> {
+    const [e] = await db.update(timelineEvents).set(data).where(eq(timelineEvents.id, id)).returning();
     return e;
   }
 

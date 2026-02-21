@@ -1,10 +1,9 @@
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { Button } from "@/components/ui/button";
 import {
   Phone, PhoneOff, PhoneMissed, Clock, CheckCircle2,
   AlertTriangle, MessageSquare, ChevronDown, ChevronUp,
-  Activity, Headphones
+  Activity, Headphones, Bot, User
 } from "lucide-react";
 import type { TimelineEvent } from "@shared/schema";
 import { useState } from "react";
@@ -25,10 +24,14 @@ const EVENT_ICONS: Record<string, typeof Phone> = {
   success: CheckCircle2,
   warning: AlertTriangle,
   scheduled: Clock,
+  campaign_started: Activity,
+  approval_granted: CheckCircle2,
+  approval_rejected: AlertTriangle,
 };
 
 const OUTCOME_STYLES: Record<string, string> = {
   success: "text-chart-3",
+  partial_success: "text-chart-2",
   connected: "text-chart-3",
   voicemail: "text-muted-foreground",
   busy: "text-chart-4",
@@ -36,20 +39,53 @@ const OUTCOME_STYLES: Record<string, string> = {
   declined: "text-destructive",
   interested: "text-chart-2",
   negotiating: "text-chart-5",
+  needs_followup: "text-chart-5",
   too_expensive: "text-chart-4",
   booked: "text-chart-3",
   initiated: "text-chart-2",
   line_busy: "text-chart-4",
   call_failed: "text-destructive",
   active: "text-chart-2",
-  no_answer: "text-muted-foreground",
   call_completed: "text-chart-3",
+  approved: "text-chart-3",
+  rejected: "text-destructive",
+  no_info: "text-muted-foreground",
 };
 
+function TranscriptView({ transcript }: { transcript: string }) {
+  const lines = transcript.split("\n").filter(l => l.trim());
+  
+  return (
+    <div className="space-y-1.5">
+      {lines.map((line, i) => {
+        const isAgent = line.startsWith("Agent:");
+        const isTarget = !isAgent && line.includes(":");
+        const speaker = line.split(":")[0];
+        const text = line.substring(line.indexOf(":") + 1).trim();
+
+        return (
+          <div key={i} className="flex items-start gap-2">
+            <div className={`flex items-center justify-center w-5 h-5 rounded-full shrink-0 mt-0.5 ${isAgent ? "bg-primary/10" : "bg-muted"}`}>
+              {isAgent ? <Bot className="w-3 h-3 text-primary" /> : <User className="w-3 h-3 text-muted-foreground" />}
+            </div>
+            <div className="flex-1 min-w-0">
+              <span className={`text-xs font-medium ${isAgent ? "text-primary" : "text-foreground"}`}>{speaker}</span>
+              <p className="text-xs text-muted-foreground leading-relaxed">{text}</p>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function TimelineEventCard({ event }: { event: TimelineEvent }) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(event.type === "call_started");
   const Icon = EVENT_ICONS[event.type] || Phone;
-  const outcomeStyle = event.outcome ? OUTCOME_STYLES[event.outcome.toLowerCase().replace(/\s+/g, "_")] || "" : "";
+  const outcomeKey = event.outcome?.toLowerCase().replace(/\s+/g, "_").replace(/[()]/g, "").replace(/\d+s?/g, "").replace(/_+$/, "") || "";
+  const outcomeStyle = OUTCOME_STYLES[outcomeKey] || "";
+
+  const hasMultipleTurns = event.transcript && event.transcript.split("\n").filter(l => l.trim()).length > 2;
 
   return (
     <div className="relative" data-testid={`timeline-event-${event.id}`}>
@@ -65,7 +101,7 @@ function TimelineEventCard({ event }: { event: TimelineEvent }) {
             </span>
           </div>
           {event.outcome && (
-            <Badge variant="secondary" className={`text-xs mt-1.5 ${outcomeStyle}`}>
+            <Badge variant="secondary" className={`text-xs mt-1.5 ${outcomeStyle}`} data-testid={`badge-outcome-${event.id}`}>
               {event.outcome}
             </Badge>
           )}
@@ -82,16 +118,20 @@ function TimelineEventCard({ event }: { event: TimelineEvent }) {
             <div className="mt-2">
               <button
                 onClick={() => setExpanded(!expanded)}
-                className="flex items-center gap-1 text-xs text-muted-foreground cursor-pointer"
+                className="flex items-center gap-1 text-xs text-muted-foreground cursor-pointer hover:text-foreground transition-colors"
                 data-testid={`button-expand-transcript-${event.id}`}
               >
                 <Headphones className="w-3 h-3" />
-                <span>Transcript</span>
+                <span>{hasMultipleTurns ? "Conversation Transcript" : "Transcript"}</span>
                 {expanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
               </button>
               {expanded && (
-                <div className="mt-1.5 p-2 rounded bg-muted/50 text-xs leading-relaxed whitespace-pre-wrap max-h-40 overflow-y-auto">
-                  {event.transcript}
+                <div className="mt-1.5 p-2 rounded bg-muted/50 max-h-60 overflow-y-auto" data-testid={`transcript-content-${event.id}`}>
+                  {hasMultipleTurns ? (
+                    <TranscriptView transcript={event.transcript} />
+                  ) : (
+                    <p className="text-xs leading-relaxed whitespace-pre-wrap">{event.transcript}</p>
+                  )}
                 </div>
               )}
             </div>
@@ -103,22 +143,24 @@ function TimelineEventCard({ event }: { event: TimelineEvent }) {
 }
 
 export function TimelinePanel({ events, isCallActive, liveTranscript }: TimelinePanelProps) {
+  const hasActiveCall = events.some(e => e.type === "call_started" && e.transcript && !events.some(e2 => e2.type === "call_ended" && e2.targetId === e.targetId && new Date(e2.createdAt) > new Date(e.createdAt)));
+
   return (
     <div className="flex flex-col h-full">
       <div className="flex items-center justify-between gap-1 px-4 py-3 border-b">
         <div className="flex items-center gap-2">
           <h3 className="text-sm font-semibold tracking-tight" data-testid="text-timeline-title">Live Timeline</h3>
-          {isCallActive && (
+          {(isCallActive || hasActiveCall) && (
             <div className="flex items-center gap-1.5">
               <span className="relative flex h-2 w-2">
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-chart-3 opacity-75" />
                 <span className="relative inline-flex rounded-full h-2 w-2 bg-chart-3" />
               </span>
-              <span className="text-xs text-chart-3 font-medium">Live</span>
+              <span className="text-xs text-chart-3 font-medium" data-testid="text-live-indicator">Live</span>
             </div>
           )}
         </div>
-        <Badge variant="secondary" className="text-xs">
+        <Badge variant="secondary" className="text-xs" data-testid="badge-event-count">
           {events.length} events
         </Badge>
       </div>
@@ -129,7 +171,7 @@ export function TimelinePanel({ events, isCallActive, liveTranscript }: Timeline
             <Headphones className="w-3.5 h-3.5 text-chart-3" />
             <span className="text-xs font-medium text-chart-3">Live Transcript</span>
           </div>
-          <p className="text-xs leading-relaxed text-foreground/80">{liveTranscript}</p>
+          <TranscriptView transcript={liveTranscript} />
         </div>
       )}
 
